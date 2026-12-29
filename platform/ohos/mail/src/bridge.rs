@@ -827,16 +827,12 @@ pub(super) unsafe extern "C" fn files_dropped_napi(
             && !json.is_empty()
         {
             match staged_files(&json) {
-                Ok(files) => {
-                    let parsed = files.len();
-                    let files = files
-                        .into_iter()
-                        .filter(|file| file.path.len() <= 1024 && valid_staged_path(&file.path))
-                        .take(64)
-                        .collect::<Vec<_>>();
-                    if files.len() < parsed {
+                Ok(mut files) => {
+                    let listed = files.len();
+                    files.retain(|file| valid_staged_path(&file.path));
+                    if files.len() < listed {
                         slint_ohos_backend::ohos_error!(
-                            "mail: filesDropped: ignored invalid or excess staged paths"
+                            "mail: filesDropped: ignored a path outside the staged copies"
                         );
                     }
                     if !files.is_empty() {
