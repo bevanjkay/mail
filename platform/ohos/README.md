@@ -286,15 +286,16 @@ hand packing necessary — they are handled (and asserted) in the script, do not
   its process ends, so while the app stays in the background the system's
   checks find the store taken and skip. Checks run only once the app's
   process has ended.
-- **Notification actions**: a button starts `NotificationActionAbility` with
-  the action payload and the install's random action token. The exported
-  ability checks the token, imports the native module headless, runs the
-  action through `respond_in_background` when no window is open (or hands it
-  to the running window's core when there is one), and finishes without
-  loading the mail page. Tapping the notification still opens
-  `EntryAbility` as before. `NotificationActionAbility` has no page content;
-  the system may still create an empty window stage for the short time the
-  action saves.
+- **Notification actions**: a button starts `NotificationActionAbility`, which
+  shows no page and ends itself. OpenHarmony has no receiver for this that an
+  ordinary app may use. All abilities of an app share a process, so
+  `module_init` runs once for the XComponent and once for the ability's import,
+  fills in the functions each time and starts the window's thread only for the
+  XComponent. With the app open the button goes to the window. Otherwise it
+  takes the window's lock and the store's, which stops a running check, saves
+  the action, closes the store and gives both back. When the store isn't free
+  within ten seconds, the app opens for the button. Tapping the notification
+  itself still opens `EntryAbility`.
 - **System pickers**: the document picker opens in a window over the
   XComponent without hiding it, and frames presented into the covered surface
   leave the window unresponsive once the picker closes. Each pending picker
