@@ -3256,6 +3256,9 @@ pub struct ServerSearchPage {
     pub unsearchable: Vec<i64>,
     /// Accounts whose search failed, with why.
     pub failed: Vec<(i64, String)>,
+    /// Accounts whose search for an agent stopped early, to leave room for
+    /// the user in what the server lets the account ask for in a minute.
+    pub no_room: Vec<i64>,
 }
 
 /// Stable keyset cursor for the message timeline, in either order; the

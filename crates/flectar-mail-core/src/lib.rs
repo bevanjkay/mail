@@ -16676,7 +16676,7 @@ impl Core {
             return Ok(models::ServerSearchPage::default());
         };
         let page = self
-            .search_server_for(tree, account_ids, cursors, limit)
+            .search_server_for(tree, account_ids, cursors, limit, false)
             .await?;
         let message_ids = page
             .messages
@@ -16687,15 +16687,16 @@ impl Core {
         Ok(page)
     }
 
-    /// [`Self::search_server`] for a query as `tree`, when it is not a search
-    /// of the user: it isn't remembered for the mail list, and a keyring that
-    /// the user closed does not ask again.
+    /// [`Self::search_server`] for a query as `tree`, which isn't remembered
+    /// for the mail list, and doesn't make a keyring that the user closed ask
+    /// again. One `for_agent` lets what the user does go first.
     pub(crate) async fn search_server_for(
         &self,
         tree: search::Expr,
         account_ids: Vec<i64>,
         cursors: Vec<(i64, models::ServerSearchCursor)>,
         limit: usize,
+        for_agent: bool,
     ) -> Result<models::ServerSearchPage> {
         let mut page = models::ServerSearchPage::default();
         let limit = limit.clamp(1, 100);
@@ -16727,7 +16728,12 @@ impl Core {
                     .unwrap_or_default();
                 let tree = tree.clone();
                 searches.push(async move {
-                    (account_id, handle.search_server(tree, cursor, limit).await)
+                    let found = if for_agent {
+                        handle.search_server_for_agent(tree, cursor, limit).await
+                    } else {
+                        handle.search_server(tree, cursor, limit).await
+                    };
+                    (account_id, found)
                 });
             }
         }
@@ -16736,6 +16742,9 @@ impl Core {
             match result {
                 Ok(hits) => {
                     message_ids.extend(hits.message_ids);
+                    if hits.no_room {
+                        page.no_room.push(account_id);
+                    }
                     if let Some(next) = hits.next {
                         page.cursors.push((account_id, next));
                     }

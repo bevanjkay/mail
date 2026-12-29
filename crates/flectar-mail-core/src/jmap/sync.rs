@@ -6471,7 +6471,11 @@ pub(super) async fn mark_submission_accepted(
         })
 }
 
-async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<PriorityFetchCmd>) {
+pub(crate) async fn body_actor(
+    ctx: SyncCtx,
+    config: AccountConfig,
+    mut rx: mpsc::Receiver<PriorityFetchCmd>,
+) {
     let mut session = None;
     while let Some(command) = rx.recv().await {
         match command {
@@ -6519,6 +6523,7 @@ async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                 cursor,
                 limit,
                 mut complete,
+                ..
             } => {
                 let search = search_server(&ctx, &config, &mut session, &tree, &cursor, limit);
                 let search = while_awaited(&mut complete, large_step(search));
@@ -6569,6 +6574,7 @@ async fn search_server(
             return Ok(ServerHits {
                 message_ids: Vec::new(),
                 next: None,
+                no_room: false,
             });
         }
         JmapSearch::Filter(filter) => filter,
@@ -6666,6 +6672,7 @@ async fn search_server(
             position,
             ..ServerSearchCursor::default()
         }),
+        no_room: false,
     })
 }
 

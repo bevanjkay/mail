@@ -4867,6 +4867,7 @@ async fn a_server_search_stops_when_nobody_waits_for_it() {
             tree: crate::search::parse(words).tree.unwrap(),
             cursor: Box::default(),
             limit: 3,
+            for_agent: false,
             complete,
         };
         commands_tx.try_send(search).unwrap();

@@ -172,9 +172,11 @@ fn describe(problem: ServerSearchProblem) -> (&'static str, &'static str) {
             "sign_in_needed",
             "The user must sign in again in Flectar Mail.",
         ),
-        ServerSearchProblem::ServerWait => {
-            ("server_wait", "The mail server asked Flectar Mail to wait.")
-        }
+        ServerSearchProblem::ServerWait => (
+            "server_wait",
+            "The mail server lets Flectar Mail ask for no more right now. Try again in a few \
+             minutes.",
+        ),
         ServerSearchProblem::Offline => ("offline", "The account is not connected."),
         ServerSearchProblem::NoAnswer => ("no_answer", "The server did not answer in time."),
         ServerSearchProblem::Failed => ("failed", "The search failed."),

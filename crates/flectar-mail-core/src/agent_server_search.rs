@@ -16,9 +16,6 @@ use tokio::time::Instant;
 
 /// The most messages of one account in one answer.
 pub const MAX_PER_ACCOUNT: usize = 25;
-/// How many messages to ask a server for at a time. One more than an answer
-/// has, so that the answer knows if there are more.
-const SERVER_PAGE: usize = MAX_PER_ACCOUNT + 1;
 /// How many times one call asks a server for more, when the agent may not
 /// read what the server found.
 const SERVER_PAGES: usize = 5;
@@ -69,7 +66,8 @@ pub enum ServerSearchProblem {
     NotSearchable,
     /// The user must sign in again.
     SignIn,
-    /// The server asked the app to wait.
+    /// The server lets the account ask for no more for now, or what is left is
+    /// kept for the user.
     ServerWait,
     /// The account is not connected.
     Offline,
@@ -93,6 +91,8 @@ enum Asked {
     Found {
         messages: Vec<MessageSummary>,
         next: Option<ServerSearchCursor>,
+        /// The search stopped early, to leave room for the user.
+        no_room: bool,
     },
     Problem(ServerSearchProblem),
 }
@@ -203,7 +203,8 @@ impl Core {
             match refused {
                 Some(problem) => Ok(Asked::Problem(problem)),
                 None => {
-                    self.agent_ask_server(query, account_id, cursor, folders, readable)
+                    // One more than the answer has tells if there are more.
+                    self.agent_ask_server(query, account_id, cursor, folders, readable, limit + 1)
                         .await
                 }
             }
@@ -211,8 +212,8 @@ impl Core {
         .await
     }
 
-    /// One page of the server of the account, with only the messages that the
-    /// agent may read.
+    /// One page of the server of the account, of up to `size` new messages,
+    /// with only those that the agent may read.
     async fn agent_ask_server(
         &self,
         query: &str,
@@ -220,6 +221,7 @@ impl Core {
         mut cursor: ServerSearchCursor,
         folders: &[Folder],
         readable: &[i64],
+        size: usize,
     ) -> Result<Asked> {
         let hidden = folders
             .iter()
@@ -230,12 +232,14 @@ impl Core {
             return Ok(Asked::Found {
                 messages: Vec::new(),
                 next: None,
+                no_room: false,
             });
         }
         let Some(tree) = agent_tree(query) else {
             return Ok(Asked::Found {
                 messages: Vec::new(),
                 next: None,
+                no_room: false,
             });
         };
         // The searches keep no mail of these folders here, and go on past it.
@@ -246,7 +250,8 @@ impl Core {
                 tree,
                 vec![account_id],
                 vec![(account_id, cursor)],
-                SERVER_PAGE,
+                size,
+                true,
             )
             .await?;
         if page.unsearchable.contains(&account_id) {
@@ -261,6 +266,7 @@ impl Core {
         Ok(Asked::Found {
             messages: self.agent_found_messages(query, found, readable).await?,
             next: page.cursors.into_iter().next().map(|(_, cursor)| cursor),
+            no_room: !page.no_room.is_empty(),
         })
     }
 
@@ -350,13 +356,23 @@ where
             break;
         };
         match asked? {
-            Asked::Found { messages, next } => {
+            Asked::Found {
+                messages,
+                next,
+                no_room,
+            } => {
                 let new = messages
                     .into_iter()
                     .filter(|message| progress.seen.insert(message.id));
                 found.extend(new);
                 progress.ended = next.is_none();
                 progress.cursor = next;
+                if no_room {
+                    if !progress.ended && found.len() <= limit {
+                        problem = Some(ServerSearchProblem::ServerWait);
+                    }
+                    break;
+                }
             }
             Asked::Problem(reason) => {
                 progress.ended = reason == ServerSearchProblem::NotSearchable;
@@ -450,6 +466,7 @@ mod tests {
         Asked::Found {
             messages: messages.to_vec(),
             next: next.map(at),
+            no_room: false,
         }
     }
 
@@ -580,6 +597,39 @@ mod tests {
         assert_eq!(asked.len(), SERVER_PAGES);
         assert!(gathered.has_more());
         assert_eq!(gathered.progress.cursor, Some(at(SERVER_PAGES as u64)));
+    }
+
+    /// What is left of a server's limit is for the user. An agent gets what
+    /// was found by then, and goes on from there later.
+    #[tokio::test]
+    async fn a_search_that_leaves_room_for_the_user_goes_on_later() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = core(directory.path()).await;
+        core.db
+            .write(|conn| {
+                testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mail = messages_in(&core, vec![1; 3]).await;
+        let stopped = || Asked::Found {
+            messages: mail.clone(),
+            next: Some(at(3)),
+            no_room: true,
+        };
+
+        let (few, asked) = gathered(AccountProgress::default(), &[], 5, vec![stopped()]).await;
+        assert_eq!(asked, [0]);
+        assert_eq!(ids(&few.messages), ids(&mail));
+        assert_eq!(few.problem, Some(ServerSearchProblem::ServerWait));
+        assert!(few.has_more());
+        assert_eq!(few.progress.cursor, Some(at(3)));
+
+        // An answer that is full has no problem to tell.
+        let (full, _) = gathered(AccountProgress::default(), &[], 2, vec![stopped()]).await;
+        assert_eq!(ids(&full.messages), ids(&mail[..2]));
+        assert_eq!(full.problem, None);
     }
 
     #[tokio::test(start_paused = true)]

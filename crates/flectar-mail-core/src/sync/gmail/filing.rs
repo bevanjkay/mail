@@ -153,36 +153,35 @@ impl HiddenLabels {
         })
     }
 
-    /// The mail with one of the labels that Gmail finds for `query` all the
-    /// same, by the labels' ids: up to [`SERVER_SEARCH_PAGES`] pages for each.
+    /// Those of `labels` that are left out.
+    pub(super) fn among(&self, labels: BTreeSet<String>) -> impl Iterator<Item = String> {
+        labels
+            .into_iter()
+            .filter(move |label| self.ids.contains(label))
+    }
+
+    /// The mail with `label` that Gmail finds for `query` all the same: up to
+    /// [`SERVER_SEARCH_PAGES`] pages of it.
     pub(super) async fn passed(
         &self,
         api: &GmailApi,
         base: &str,
         query: &str,
-    ) -> Result<HashSet<String>> {
-        let searches = self.ids.iter().cloned().map(|label| async move {
-            let mut found = Vec::new();
-            let mut token = None;
-            for _ in 0..SERVER_SEARCH_PAGES {
-                let (ids, next) = api
-                    .search_page(base, query, IDS_ASKED, Some(&label), token.as_deref())
-                    .await?;
-                found.extend(ids);
-                token = next;
-                if token.is_none() {
-                    break;
-                }
+        label: &str,
+    ) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        let mut token = None;
+        for _ in 0..SERVER_SEARCH_PAGES {
+            let (ids, next) = api
+                .search_page(base, query, IDS_ASKED, Some(label), token.as_deref())
+                .await?;
+            found.extend(ids);
+            token = next;
+            if token.is_none() {
+                break;
             }
-            Ok::<_, CoreError>(found)
-        });
-        // As many requests at once as Gmail makes of a batch.
-        let mut searches = stream::iter(searches).buffer_unordered(BATCH_SIZE);
-        let mut passed = HashSet::new();
-        while let Some(found) = searches.next().await {
-            passed.extend(found?);
         }
-        Ok(passed)
+        Ok(found)
     }
 
     /// Whether mail with `labels` is left out.

@@ -175,6 +175,7 @@ pub(super) async fn search_server(
     let nothing = ServerHits {
         message_ids: Vec::new(),
         next: None,
+        no_room: false,
     };
     let request = server::graph(tree);
     if request == GraphSearch::Nothing {
@@ -376,6 +377,7 @@ pub(super) async fn search_server(
     Ok(ServerHits {
         message_ids,
         next: more.then_some(at),
+        no_room: false,
     })
 }
 

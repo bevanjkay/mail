@@ -217,6 +217,7 @@ async fn the_reader_replaces_a_dead_connection_before_the_account_s_turn() {
             tree: crate::search::parse("lunch").tree.unwrap(),
             cursor: Box::default(),
             limit: 10,
+            for_agent: false,
             complete,
         })
         .unwrap();

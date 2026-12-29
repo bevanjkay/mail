@@ -694,7 +694,8 @@ async fn an_outlook_folder_hidden_between_two_pages_stays_out_of_the_next_one() 
             page(None, vec![listed("c", "inbox", 400)]),
         ]
     };
-    let mut app = app(results().into_iter().chain(results()).collect()).await;
+    // The first page of results has more than the first answer needs.
+    let mut app = app(results().into_iter().take(1).chain(results()).collect()).await;
     let inbox = app.f.folder_id("Inbox").await;
     let old = app.f.folder_id("Old").await;
     let found = |page: &AgentServerPage| {

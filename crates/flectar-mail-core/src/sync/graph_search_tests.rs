@@ -694,6 +694,7 @@ async fn opening_mail_does_not_wait_for_a_search() {
         tree: crate::search::parse("plan").tree.unwrap(),
         cursor: Box::default(),
         limit: 10,
+        for_agent: true,
         complete,
     })
     .await
@@ -798,6 +799,7 @@ async fn a_search_waits_when_the_server_asks_and_reports_a_refusal() {
             tree: crate::search::parse("plan").tree.unwrap(),
             cursor: Box::default(),
             limit: 10,
+            for_agent: false,
             complete,
         })
         .await

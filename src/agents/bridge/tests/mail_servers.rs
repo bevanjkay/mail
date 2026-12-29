@@ -81,6 +81,8 @@ struct ServerMail {
     folders: Vec<ServerFolder>,
     /// Users that the server turns away, with the reply code.
     refused: Vec<(&'static str, &'static str)>,
+    /// Searches for words get no answer, and how many came since.
+    silent: Option<usize>,
 }
 
 /// A local IMAP server, without encryption, as far as Flectar Mail uses one.
@@ -115,6 +117,7 @@ impl ImapServer {
                     },
                 ],
                 refused: Vec::new(),
+                silent: None,
             })),
         };
         let serving = server.clone();
@@ -158,6 +161,19 @@ impl ImapServer {
             let (tag, rest) = command.split_once(' ').unwrap_or((&command, ""));
             let (verb, arguments) = rest.split_once(' ').unwrap_or((rest, ""));
             let ok = format!("{tag} OK done\r\n");
+            let silent = {
+                let mut mail = self.mail.lock().unwrap();
+                match &mut mail.silent {
+                    Some(came) if rest.contains("SEARCH") && rest.contains("TEXT") => {
+                        *came += 1;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if silent {
+                std::future::pending::<()>().await;
+            }
             let reply = match verb.to_ascii_uppercase().as_str() {
                 "CAPABILITY" => {
                     format!("* CAPABILITY IMAP4rev1 UIDPLUS SPECIAL-USE\r\n{ok}")
@@ -690,6 +706,46 @@ async fn agents_find_mail_that_is_only_on_the_server() {
     assert_eq!(entry.items, 1);
     assert_eq!(entry.outcome, flectar_mail_core::models::AgentOutcome::Done);
     assert!(!format!("{entry:?}").contains("invoice"), "{entry:?}");
+}
+
+/// What the user opens doesn't wait for a search of an agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_opens_while_an_agent_searches_an_imap_server() {
+    let server = ImapServer::start().await;
+    let profile = tempfile::tempdir().unwrap();
+    let (core, mut host) = app_with(profile.path(), &server, &["reader"]).await;
+    let found = search(&mut host, json!({ "query": "invoice" })).await;
+    let message_id = found["messages"][0]["id"].as_i64().unwrap();
+
+    server.mail.lock().unwrap().silent = Some(0);
+    let searching = tokio::spawn({
+        let core = Arc::clone(&core);
+        let account = (host.account_id, Default::default());
+        let folders = core.list_folders(Some(host.account_id)).await.unwrap();
+        let readable = folders.iter().map(|folder| folder.id).collect();
+        async move {
+            core.agent_search_servers("lunch", vec![account], readable, 10)
+                .await
+        }
+    });
+    let opened = async {
+        while server.mail.lock().unwrap().silent == Some(0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        loop {
+            let message = core.stored_message(message_id).await.unwrap();
+            if message.body_state == "cached" {
+                return message.text_body.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let text = tokio::time::timeout(Duration::from_secs(10), opened)
+        .await
+        .expect("the message waited for the search");
+    assert_eq!(text.trim(), "About Old invoice.");
+    assert!(!searching.is_finished());
+    searching.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

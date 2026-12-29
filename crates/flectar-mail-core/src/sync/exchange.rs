@@ -3195,6 +3195,7 @@ async fn open_mail(
                 cursor,
                 limit,
                 complete,
+                ..
             } => {
                 let request = search::Request {
                     tree,

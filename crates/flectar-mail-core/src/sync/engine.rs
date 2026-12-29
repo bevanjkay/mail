@@ -276,6 +276,12 @@ pub struct AccountHandle {
     /// Separate channel + connection for on-demand body reads so opening a
     /// message never waits behind a long bulk-sync cycle on the main actor.
     body_tx: mpsc::Sender<PriorityFetchCmd>,
+    /// The searches of agents, for a reader of their own, so that what the
+    /// user opens or searches for doesn't wait behind them. Unset where the
+    /// account's reader does searches beside the rest.
+    agent_tx: Option<mpsc::Sender<PriorityFetchCmd>>,
+    /// Held while an agent's search runs: an account does one at a time.
+    agent_turn: Arc<tokio::sync::Mutex<()>>,
     /// Wake the SMTP or Exchange worker, or let Gmail check for sends
     /// during a draft upload, and JMAP during a sync. One wake-up covers all
     /// due sends.
@@ -326,6 +332,8 @@ pub(crate) enum PriorityFetchCmd {
         tree: crate::search::Expr,
         cursor: Box<ServerSearchCursor>,
         limit: usize,
+        /// An agent asked, so it leaves room for what the user does.
+        for_agent: bool,
         complete: oneshot::Sender<std::result::Result<ServerHits, String>>,
     },
 }
@@ -350,6 +358,9 @@ pub(crate) enum BodyFetch {
 pub(crate) struct ServerHits {
     pub message_ids: Vec<i64>,
     pub next: Option<ServerSearchCursor>,
+    /// An agent's search stopped early, as the rest of what the account may
+    /// ask for this minute is for the user.
+    pub no_room: bool,
 }
 
 /// Runs `search` while somebody waits for its answer on `complete`. It stops,
@@ -522,13 +533,39 @@ impl AccountHandle {
         cursor: ServerSearchCursor,
         limit: usize,
     ) -> Result<ServerHits> {
+        self.search_through(&self.body_tx, tree, cursor, limit, false)
+            .await
+    }
+
+    /// As [`Self::search_server`], for an agent. It waits for the account's
+    /// other searches of agents, and nothing of the user waits for it.
+    pub(crate) async fn search_server_for_agent(
+        &self,
+        tree: crate::search::Expr,
+        cursor: ServerSearchCursor,
+        limit: usize,
+    ) -> Result<ServerHits> {
+        let _turn = self.agent_turn.lock().await;
+        let queue = self.agent_tx.as_ref().unwrap_or(&self.body_tx);
+        self.search_through(queue, tree, cursor, limit, true).await
+    }
+
+    async fn search_through(
+        &self,
+        queue: &mpsc::Sender<PriorityFetchCmd>,
+        tree: crate::search::Expr,
+        cursor: ServerSearchCursor,
+        limit: usize,
+        for_agent: bool,
+    ) -> Result<ServerHits> {
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            self.body_tx.send(PriorityFetchCmd::Search {
+            queue.send(PriorityFetchCmd::Search {
                 tree,
                 cursor: Box::new(cursor),
                 limit,
+                for_agent,
                 complete: tx,
             }),
         )
@@ -589,6 +626,8 @@ impl AccountHandle {
             account_id,
             tx,
             body_tx,
+            agent_tx: None,
+            agent_turn: Default::default(),
             send_tx: None,
             restore_tx: None,
             settings_tx: None,
@@ -640,6 +679,26 @@ impl AccountHandle {
         }
     }
 
+    /// A handle of an account whose mail and searches of agents each go to a
+    /// reader that `open` starts, as [`spawn_account`] has it.
+    pub(crate) fn for_test_readers<Reader>(
+        ctx: SyncCtx,
+        config: AccountConfig,
+        open: impl Fn(mpsc::Receiver<PriorityFetchCmd>) -> Reader + Send + Sync + 'static,
+    ) -> Self
+    where
+        Reader: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (body_tx, bodies) = mpsc::channel(4);
+        let (agent_tx, asked) = mpsc::channel(1);
+        let mut handle = Self::for_test_bodies(config.id, body_tx, tokio::spawn(open(bodies)));
+        handle.agent_tx = Some(agent_tx);
+        let agents =
+            tokio::spawn(async move { run_agent_searches(&ctx, &config, asked, open).await });
+        handle.tasks.lock().unwrap().push(agents);
+        handle
+    }
+
     /// A handle whose commands go to `tx` and whose body requests go to
     /// `body_tx`, with `reader` as the worker that takes those.
     pub(crate) fn for_test_workers(
@@ -674,6 +733,8 @@ mod account_handle_tests {
             account_id: 7,
             tx,
             body_tx,
+            agent_tx: None,
+            agent_turn: Default::default(),
             send_tx: Some(send_tx),
             restore_tx: None,
             settings_tx: Some(settings_tx),
@@ -861,10 +922,15 @@ pub fn spawn_account(ctx: SyncCtx, config: AccountConfig) -> AccountHandle {
     // A JMAP account's worker syncs its contacts too.
     let (contacts_tx, contacts_rx) = mpsc::channel(CONTACT_REQUEST_QUEUE_CAPACITY);
     let contacts_tx = (config.mail_protocol == MailProtocol::Jmap).then_some(contacts_tx);
+    let agents = matches!(
+        config.mail_protocol,
+        MailProtocol::Imap | MailProtocol::Gmail | MailProtocol::Jmap
+    )
+    .then(|| (ctx.clone(), config.clone()));
     // Gmail and JMAP send from their own worker, Gmail also during an upload
     // and JMAP during a sync. SMTP-based protocols and Exchange get a
     // dedicated submission worker that never waits behind mailbox sync.
-    let (joins, send_tx, restore_tx) =
+    let (mut joins, send_tx, restore_tx) =
         crate::net::timeouts::sync_scope(server_timeout, || match config.mail_protocol {
             MailProtocol::Gmail => {
                 // Rules can run there as Gmail filters.
@@ -1005,10 +1071,26 @@ pub fn spawn_account(ctx: SyncCtx, config: AccountConfig) -> AccountHandle {
                 (joins, Some(send_tx), None)
             }
         });
+    let agent_tx = agents.map(|(ctx, config)| {
+        // One search runs at a time (see `AccountHandle::agent_turn`).
+        let (agent_tx, asked) = mpsc::channel(1);
+        joins.push(crate::net::timeouts::sync_scope(server_timeout, || {
+            crate::net::timeouts::spawn(async move {
+                let (ctx, config) = (&ctx, &config);
+                run_agent_searches(ctx, config, asked, |searches| {
+                    open_reader(ctx.clone(), config.clone(), searches)
+                })
+                .await
+            })
+        }));
+        agent_tx
+    });
     AccountHandle {
         account_id,
         tx,
         body_tx,
+        agent_tx,
+        agent_turn: Default::default(),
         send_tx,
         restore_tx,
         settings_tx: Some(settings_tx),
@@ -1028,6 +1110,8 @@ pub fn spawn_local(ctx: SyncCtx, account_id: i64) -> AccountHandle {
         account_id,
         tx,
         body_tx,
+        agent_tx: None,
+        agent_turn: Default::default(),
         send_tx: None,
         restore_tx: None,
         settings_tx: None,
@@ -1163,6 +1247,59 @@ pub(crate) fn sync_interval(minutes: i64) -> std::time::Duration {
     std::time::Duration::from_secs(minutes * 60)
 }
 
+/// How long the reader of agents' searches stays open after one was asked
+/// for: an agent often asks for the next page.
+const AGENT_READER_OPEN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The worker that reads for the user, of an IMAP, Gmail or JMAP account.
+fn open_reader(
+    ctx: SyncCtx,
+    config: AccountConfig,
+    rx: mpsc::Receiver<PriorityFetchCmd>,
+) -> futures::future::BoxFuture<'static, ()> {
+    match config.mail_protocol {
+        MailProtocol::Gmail => Box::pin(crate::sync::gmail::run_reader(ctx, config, rx)),
+        MailProtocol::Jmap => Box::pin(crate::jmap::sync::body_actor(ctx, config, rx)),
+        _ => Box::pin(run_body_fetcher(ctx, config, rx)),
+    }
+}
+
+/// Does the searches of agents beside the account's reader, each with a
+/// reader that `open` starts for them and that ends after
+/// [`AGENT_READER_OPEN`]. On IMAP it takes one of the connections for work in
+/// the background, so the server sees no more of them than without agents.
+async fn run_agent_searches<Reader>(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    mut asked: mpsc::Receiver<PriorityFetchCmd>,
+    open: impl Fn(mpsc::Receiver<PriorityFetchCmd>) -> Reader,
+) where
+    Reader: std::future::Future<Output = ()>,
+{
+    while let Some(first) = asked.recv().await {
+        let pace = ctx.pace.account(config.id);
+        let _connection = match config.mail_protocol {
+            MailProtocol::Imap => Some(pace.bulk().await),
+            _ => None,
+        };
+        let (tx, searches) = mpsc::channel(1);
+        let asked = &mut asked;
+        let hand_on = async move {
+            let mut next = Some(first);
+            while let Some(search) = next {
+                if tx.send(search).await.is_err() {
+                    return;
+                }
+                next = tokio::time::timeout(AGENT_READER_OPEN, asked.recv())
+                    .await
+                    .ok()
+                    .flatten();
+            }
+        };
+        tokio::join!(open(searches), hand_on);
+    }
+}
+
 /// Dedicated reader connection. Owns its own IMAP session and services only
 /// on-demand single-message body fetches (user opened a thread). Kept separate
 /// from `run_actor` so reading an email is instant even while the main actor is
@@ -1238,6 +1375,7 @@ async fn run_body_fetcher(
                 cursor,
                 limit,
                 mut complete,
+                ..
             } => {
                 let mut result = Err(CoreError::Other("the server search did not run".into()));
                 for _ in 0..2 {
@@ -1368,6 +1506,9 @@ async fn run_body_fetcher(
             // can't spin a fail/retry loop (#1116).
             body_failures::release_all(&ctx, account_id, ids, failure).await;
         }
+    }
+    if let Some(open) = session {
+        imap::logout(open).await;
     }
 }
 
@@ -5794,6 +5935,7 @@ async fn search_server(
             return Ok(ServerHits {
                 message_ids: Vec::new(),
                 next: None,
+                no_room: false,
             });
         }
         // Spelled as RFC 3501 writes it: some servers refuse `utf-8`.
@@ -5992,6 +6134,7 @@ async fn search_server(
             below,
             ..ServerSearchCursor::default()
         }),
+        no_room: false,
     })
 }
 
