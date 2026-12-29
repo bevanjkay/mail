@@ -5995,9 +5995,33 @@ async fn search_server(
     })
 }
 
-/// How many Message-IDs one search asks for, so that its line stays short
-/// enough for every server.
+/// How many Message-IDs one search asks for, and how many bytes of them, so
+/// that its line stays short enough for every server: RFC 7162 section 4 has
+/// servers take 8,192 bytes.
 const COPIES_ASKED: usize = 30;
+const COPIES_ASKED_BYTES: usize = 6_000;
+/// What a search writes around a Message-ID, at most.
+const COPY_KEY_BYTES: usize = 40;
+
+/// `ids` in the parts that one search each asks for.
+fn copies_asked(ids: &[String]) -> Vec<&[String]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (index, id) in ids.iter().enumerate() {
+        let more = id.len() + COPY_KEY_BYTES;
+        if index > start && (index - start == COPIES_ASKED || bytes + more > COPIES_ASKED_BYTES) {
+            parts.push(&ids[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes += more;
+    }
+    if start < ids.len() {
+        parts.push(&ids[start..]);
+    }
+    parts
+}
 
 /// Takes the messages that are also in one of the folders `left_out` out of
 /// what a search found elsewhere: `kept`, the ids of those kept here, and
@@ -6047,7 +6071,7 @@ async fn leave_out_copies(
             break;
         }
         imap::select(session, &folder.path).await?;
-        for ids in wanted.chunks(COPIES_ASKED) {
+        for ids in copies_asked(&wanted) {
             let ids = ids.iter().cloned().map(Filter::MessageId).map(Expr::Filter);
             let any = Expr::Or(ids.collect());
             let ImapSearch::Criteria { criteria, .. } = server::imap(&any, &chrono::Local) else {
@@ -8717,6 +8741,24 @@ mod sent_identity_tests {
             assert_eq!(mail.stored().await, [(1, None, false)]);
             assert_eq!(mail.state().await, ("done".into(), 0));
         }
+    }
+}
+
+#[cfg(test)]
+mod copies_tests {
+    use super::*;
+
+    /// A line has 30 Message-IDs at most, and fewer when they are long.
+    #[test]
+    fn a_search_for_copies_keeps_its_line_short() {
+        let lengths = |ids: &[String]| {
+            let parts = copies_asked(ids).into_iter();
+            parts.map(<[String]>::len).collect::<Vec<_>>()
+        };
+        assert_eq!(lengths(&[]), [0; 0]);
+        assert_eq!(lengths(&vec!["a@mail.example".to_owned(); 61]), [30, 30, 1]);
+        assert_eq!(lengths(&vec!["a".repeat(900); 13]), [6, 6, 1]);
+        assert_eq!(lengths(&vec!["a".repeat(9_000); 2]), [1, 1]);
     }
 }
 
