@@ -1,10 +1,11 @@
 //! Records a domain publishes, asked of the device's own resolver: the
 //! mail server (MX) mail apps look for when a provider publishes no
-//! configuration of its own, and the calendar and contacts services (SRV,
-//! with a TXT path) of RFC 6764. Each platform's resolver API keeps the
-//! device's DNS settings: private or encrypted DNS, VPN and per-domain
-//! rules. Answers aren't authenticated, so whatever is derived from them is
-//! only offered for the person to confirm, or checked against TLS.
+//! configuration of its own, the calendar and contacts services (SRV, with a
+//! TXT path) of RFC 6764, and the JMAP service of RFC 8620. Each platform's
+//! resolver API keeps the device's DNS settings: private or encrypted DNS,
+//! VPN and per-domain rules. Answers aren't authenticated, so whatever is
+//! derived from them is only offered for the person to confirm, or checked
+//! against TLS.
 
 use std::time::Duration;
 

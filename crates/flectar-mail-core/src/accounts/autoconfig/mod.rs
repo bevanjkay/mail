@@ -10,7 +10,8 @@
 //! up the same way (the draft's section 4.3).
 //!
 //! The calendar and contacts servers for an address are found the same
-//! way, or through the domain's DNS records for them (`dav`).
+//! way, or through the domain's DNS records for them (`dav`), and so is its
+//! JMAP server (`jmap`).
 //!
 //! A file fetched over plain HTTP could have been altered on the way, and a
 //! DNS answer could be forged, so such results are marked untrusted and the
@@ -18,11 +19,15 @@
 //! 7.3).
 
 mod dav;
+mod jmap;
+#[cfg(test)]
+mod jmap_tests;
 mod parse;
 #[cfg(test)]
 mod tests;
 
 pub use dav::{DavDiscovery, DavService, DavSource, discover_dav};
+pub use jmap::{JmapDiscovery, check_jmap, discover_account, same_server_domain};
 
 use std::{future::Future, pin::Pin, time::Duration};
 

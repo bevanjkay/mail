@@ -1608,6 +1608,7 @@ export component SettingsDialog inherits Rectangle {
     private property <bool> account_form_valid: root.filled(root.account_email, "address")
         && (root.filled(root.account_password, "password") || root.keeps_account_password)
         && AccountDiscovery.ready
+        && !AccountDiscovery.waits(root.account_protocol, root.jmap_url)
         && (!root.account_has_servers || (
             root.filled(root.incoming_host, "incoming-host")
             && root.filled(root.incoming_port, "incoming-port")
@@ -1635,6 +1636,8 @@ export component SettingsDialog inherits Rectangle {
         }
         if root.edits-password(account) {
             root.account_email = account.email;
+            AccountDiscovery.state = "";
+            AccountDiscovery.stop();
             NewSenderName.clear();
             root.account_username = account.username;
             root.account_protocol = account.mail_protocol;
@@ -1722,6 +1725,7 @@ export component SettingsDialog inherits Rectangle {
         NewSenderName.start();
         AccountDiscovery.state = "";
         AccountDiscovery.confirmed = false;
+        AccountDiscovery.stop();
         root.account_username = "";
         root.account_password = "";
         root.account_protocol = "imap";

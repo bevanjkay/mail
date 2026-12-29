@@ -13,58 +13,8 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 
 #: ui/account-discovery.slint
-msgid "Looking up the server settings for {}…"
-msgstr ""
-
-#: ui/account-discovery.slint
 msgid ""
-"No server settings were found for {}. Your provider's help pages list them."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid ""
-"{0}'s mail goes to servers at {1}, so these are {1}'s settings. DNS answers "
-"can be forged, so check the server names before connecting."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid ""
-"These settings for {} came over an unencrypted connection and could have "
-"been changed on the way. Check the server names before connecting."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid ""
-"Server settings for {} are filled in from the public provider database. "
-"Check them before connecting."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid "Server settings are filled in from {}'s own configuration."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid "I checked these servers and trust them"
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid "Looking up the calendar server for {}…"
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid "Looking up the contacts server for {}…"
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid ""
-"No calendar server was found for {}. Your provider's help pages give its "
-"address."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid ""
-"No contacts server was found for {}. Your provider's help pages give its "
-"address."
+"No JMAP server was found for {}. Your provider's help pages give its address."
 msgstr ""
 
 #: ui/account-discovery.slint
@@ -104,7 +54,62 @@ msgid "The server address is filled in from {}'s own configuration."
 msgstr ""
 
 #: ui/account-discovery.slint
+msgid "Looking up the server settings for {}…"
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"No server settings were found for {}. Your provider's help pages list them."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"{0}'s mail goes to servers at {1}, so these are {1}'s settings. DNS answers "
+"can be forged, so check the server names before connecting."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"These settings for {} came over an unencrypted connection and could have "
+"been changed on the way. Check the server names before connecting."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"Server settings for {} are filled in from the public provider database. "
+"Check them before connecting."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid "Server settings are filled in from {}'s own configuration."
+msgstr ""
+
+#: ui/account-discovery.slint
 msgid "I checked this server and trust it"
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid "I checked these servers and trust them"
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid "Looking up the calendar server for {}…"
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid "Looking up the contacts server for {}…"
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"No calendar server was found for {}. Your provider's help pages give its "
+"address."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"No contacts server was found for {}. Your provider's help pages give its "
+"address."
 msgstr ""
 
 #: ui/address-books.slint

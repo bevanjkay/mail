@@ -4,9 +4,13 @@
 //! `flectar_mail_core::accounts::autoconfig` finds for the domain. Only a
 //! form whose servers are still untouched, or still show the last
 //! suggestion, is filled in.
+//!
+//! The domain's JMAP server is looked up beside the mail servers, which
+//! never wait for it. The form shows the host that takes the password before
+//! it can connect.
 
 use super::*;
-use flectar_mail_core::accounts::autoconfig::{self, Discovery, Source};
+use flectar_mail_core::accounts::autoconfig::{self, DavSource, Discovery, JmapDiscovery, Source};
 use flectar_mail_core::models::{
     AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
 };
@@ -28,12 +32,53 @@ struct Form {
     username: Option<String>,
     /// The JMAP address last filled in, likewise.
     jmap_url: Option<String>,
-    /// The last domain whose settings were found, and those settings.
-    found: Option<(String, Discovery)>,
+    /// What was found for the last domain looked up.
+    found: Option<Found>,
+}
+
+/// What the lookups found for a domain. The outer `None` stands for a
+/// lookup that is still running.
+#[derive(Clone, Default)]
+struct Found {
+    domain: String,
+    servers: Option<Option<Discovery>>,
+    jmap: Option<Option<JmapDiscovery>>,
+}
+
+impl Found {
+    /// Whether there is nothing left to look up for a form with `protocol`.
+    /// A lookup that found nothing for it runs again.
+    fn answers(&self, protocol: MailProtocol) -> bool {
+        if protocol == MailProtocol::Jmap {
+            matches!(self.jmap, Some(Some(_)))
+        } else {
+            matches!(self.servers, Some(Some(_))) && self.jmap.is_some()
+        }
+    }
 }
 
 thread_local! {
     static FORM: RefCell<Form> = RefCell::default();
+}
+
+pub(super) fn install(app: &AppWindow, runtime: &tokio::runtime::Handle) {
+    let discovery = app.global::<AccountDiscovery>();
+    let window = app.as_weak();
+    discovery.on_use_gmail_servers(move || {
+        if let Some(app) = window.upgrade() {
+            use_gmail_servers(&app);
+        }
+    });
+    discovery.on_stop(|| {
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+    });
+    let window = app.as_weak();
+    let runtime = runtime.clone();
+    discovery.on_check_server(move || {
+        if let Some(app) = window.upgrade() {
+            check_server(&app, &runtime);
+        }
+    });
 }
 
 /// A pending lookup from the manual form must never redirect an app password.
@@ -82,16 +127,21 @@ pub(super) fn suggest(
     };
     let cached = FORM.with_borrow(|form| {
         form.found
-            .as_ref()
-            .filter(|(found, _)| *found == domain)
-            .map(|(_, discovery)| discovery.clone())
+            .clone()
+            .filter(|found| found.domain == domain && found.answers(protocol))
     });
-    if let Some(discovery) = cached {
-        apply(app, email, &domain, Some(&discovery));
+    if let Some(found) = cached {
+        apply(app, email, &found);
         return;
     }
     // The servers of another address don't stay while this one is looked up.
     clear(app);
+    FORM.with_borrow_mut(|form| {
+        form.found = Some(Found {
+            domain: domain.clone(),
+            ..Found::default()
+        });
+    });
     notice.set_domain(domain.as_str().into());
     notice.set_state("looking".into());
     let window = app.as_weak();
@@ -101,17 +151,36 @@ pub(super) fn suggest(
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
-        let found = autoconfig::discover(&address).await;
-        let _ = window.upgrade_in_event_loop(move |app| {
-            if GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            if let Some(discovery) = &found {
-                FORM.with_borrow_mut(|form| form.found = Some((domain.clone(), discovery.clone())));
-            }
-            apply(&app, &address, &domain, found.as_ref());
-        });
+        let arrived = |put: Box<dyn FnOnce(&mut Found) + Send>| {
+            let address = address.clone();
+            let _ = window.upgrade_in_event_loop(move |app| {
+                if GENERATION.load(Ordering::SeqCst) == generation {
+                    arrive(&app, &address, put);
+                }
+            });
+        };
+        let jmap = autoconfig::discover_account(&address, |servers| {
+            let servers = servers.cloned();
+            arrived(Box::new(move |found| found.servers = Some(servers)));
+        })
+        .await;
+        arrived(Box::new(move |found| found.jmap = Some(jmap)));
     });
+}
+
+/// Keeps a result for the address looked up, and shows it if the form still
+/// waits for one. What it shows already stays as it is.
+fn arrive(app: &AppWindow, email: &str, put: impl FnOnce(&mut Found)) {
+    let found = FORM.with_borrow_mut(|form| {
+        let found = form.found.as_mut()?;
+        put(found);
+        Some(found.clone())
+    });
+    if let Some(found) = found
+        && app.global::<AccountDiscovery>().get_state() == "looking"
+    {
+        apply(app, email, &found);
+    }
 }
 
 /// The form's protocol, when its servers can be suggested.
@@ -174,10 +243,10 @@ fn lookup_domain(email: &str) -> Option<String> {
     domain.contains('.').then_some(domain)
 }
 
-/// Shows what was found for `domain` and fills the form in with it.
-fn apply(app: &AppWindow, email: &str, domain: &str, found: Option<&Discovery>) {
+/// Shows what was found and fills the form in with it.
+fn apply(app: &AppWindow, email: &str, found: &Found) {
     let notice = app.global::<AccountDiscovery>();
-    notice.set_domain(domain.into());
+    notice.set_domain(found.domain.as_str().into());
     let Some(protocol) = form_protocol(app) else {
         notice.set_state("".into());
         return;
@@ -186,18 +255,23 @@ fn apply(app: &AppWindow, email: &str, domain: &str, found: Option<&Discovery>) 
         notice.set_state("".into());
         return;
     }
-    let Some(discovery) = found else {
-        notice.set_state("none".into());
+    if protocol == MailProtocol::Jmap {
+        match &found.jmap {
+            Some(Some(jmap)) => fill_jmap(app, email, jmap),
+            Some(None) => {
+                notice.set_jmap(true);
+                notice.set_state("none".into());
+            }
+            None => notice.set_state("looking".into()),
+        }
+        return;
+    }
+    let Some(servers) = &found.servers else {
+        notice.set_state("looking".into());
         return;
     };
-    let filled = if protocol == MailProtocol::Jmap {
-        discovery.jmap.as_ref().is_some_and(|jmap| {
-            app.set_jmap_url(jmap.url.as_str().into());
-            FORM.with_borrow_mut(|form| form.jmap_url = Some(jmap.url.clone()));
-            fill_username(app, email, jmap.username.as_deref());
-            true
-        })
-    } else {
+    notice.set_jmap(false);
+    let filled = servers.as_ref().filter(|discovery| {
         // A provider with only POP3 gets a POP3 form, as the person hasn't
         // chosen servers of their own yet.
         let protocol = if discovery.incoming(protocol).is_none()
@@ -213,23 +287,92 @@ fn apply(app: &AppWindow, email: &str, domain: &str, found: Option<&Discovery>) 
             fill(app, &config, username.as_deref());
             true
         })
-    };
-    if !filled {
+    });
+    let Some(discovery) = filled else {
         notice.set_state("none".into());
         return;
-    }
-    notice.set_source(
-        match discovery.source {
-            Source::Provider => "provider",
-            Source::Database => "database",
-            Source::MailHost => "mail-host",
-        }
-        .into(),
-    );
+    };
+    notice.set_source(source_name(DavSource::Config(discovery.source)).into());
     notice.set_mail_host(discovery.mail_host.as_deref().unwrap_or_default().into());
     notice.set_trusted(discovery.trusted);
+    notice.set_checked(true);
     notice.set_confirmed(false);
     notice.set_state("found".into());
+}
+
+/// Fills in the JMAP server found, and says where it came from.
+fn fill_jmap(app: &AppWindow, email: &str, jmap: &JmapDiscovery) {
+    app.set_jmap_url(jmap.url.as_str().into());
+    FORM.with_borrow_mut(|form| form.jmap_url = Some(jmap.url.clone()));
+    fill_username(app, email, jmap.username.as_deref());
+    let notice = app.global::<AccountDiscovery>();
+    notice.set_jmap(true);
+    notice.set_source(source_name(jmap.source).into());
+    notice.set_mail_host(jmap.host.as_deref().unwrap_or_default().into());
+    notice.set_trusted(jmap.trusted);
+    notice.set_checked(jmap.checked);
+    notice.set_confirmed(false);
+    notice.set_state("found".into());
+}
+
+/// `AccountDiscovery.source`'s name for where settings came from.
+fn source_name(source: DavSource) -> &'static str {
+    match source {
+        DavSource::Config(Source::Provider) => "provider",
+        DavSource::Config(Source::Database) => "database",
+        DavSource::Config(Source::MailHost) => "mail-host",
+        DavSource::Dns => "dns",
+        DavSource::WellKnown => "website",
+    }
+}
+
+/// Asks the JMAP server the person just confirmed whether it is one, which
+/// also tells the host that takes the password. Until then the form can't
+/// connect.
+fn check_server(app: &AppWindow, runtime: &tokio::runtime::Handle) {
+    let shown = app.get_jmap_url();
+    let found = FORM.with_borrow(|form| form.found.as_ref()?.jmap.clone()?);
+    let notice = app.global::<AccountDiscovery>();
+    let Some(found) = found.filter(|found| found.url == shown.as_str()) else {
+        // The person typed another address, which is theirs.
+        notice.set_state("".into());
+        return;
+    };
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    notice.set_state("checking".into());
+    let window = app.as_weak();
+    runtime.spawn(async move {
+        let checked = autoconfig::check_jmap(&found).await;
+        let _ = window.upgrade_in_event_loop(move |app| {
+            if GENERATION.load(Ordering::SeqCst) == generation {
+                apply_check(&app, &found, checked);
+            }
+        });
+    });
+}
+
+/// Shows what the confirmed server answered. One of another domain, which a
+/// redirect led to, has to be confirmed as well.
+fn apply_check(app: &AppWindow, confirmed: &JmapDiscovery, checked: Option<JmapDiscovery>) {
+    let same = checked
+        .as_ref()
+        .is_some_and(|checked| autoconfig::same_server_domain(&confirmed.url, &checked.url));
+    let found = FORM.with_borrow_mut(|form| {
+        let found = form.found.as_mut()?;
+        found.jmap = Some(checked);
+        Some(found.clone())
+    });
+    let Some(found) = found else {
+        return;
+    };
+    if found.jmap == Some(None) {
+        clear(app);
+    }
+    apply(app, app.get_account_email().as_str(), &found);
+    let notice = app.global::<AccountDiscovery>();
+    if notice.get_state() == "found" {
+        notice.set_confirmed(same);
+    }
 }
 
 /// The form's servers for `protocol` from what was found, with the sign-in
@@ -329,9 +472,37 @@ fn clear(app: &AppWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::{lookup_domain, transport};
-    use flectar_mail_core::accounts::autoconfig::{Discovery, MailServer, Source};
-    use flectar_mail_core::models::{ConnectionSecurity, MailProtocol};
+    use super::*;
+    use flectar_mail_core::accounts::autoconfig::MailServer;
+    use i_slint_core::accessibility::{
+        AccessibilityAction, AccessibleStringProperty, SupportedAccessibilityAction,
+    };
+    use i_slint_core::item_tree::ItemRc;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use std::ops::ControlFlow;
+
+    /// Presses the last shown control with this label, which is the open
+    /// form's. Hidden ones only measure the labels.
+    fn press(app: &AppWindow, label: &str) {
+        slint::platform::update_timers_and_animations();
+        let window = i_slint_core::window::WindowInner::from_pub(app.window());
+        let mut last = None;
+        let _ = ItemRc::new_root(window.component()).visit_descendants(|item| {
+            let named = item.accessible_string_property(AccessibleStringProperty::Label);
+            if named.as_deref() == Some(label)
+                && item.is_visible()
+                && item
+                    .supported_accessibility_actions()
+                    .contains(SupportedAccessibilityAction::Default)
+            {
+                last = Some(item.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        last.unwrap_or_else(|| panic!("no control is called {label:?}"))
+            .accessible_action(&AccessibilityAction::Default);
+        slint::platform::update_timers_and_animations();
+    }
 
     fn server(host: &str, port: u16, security: ConnectionSecurity) -> MailServer {
         MailServer {
@@ -342,20 +513,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn addresses_are_looked_up_by_their_lowercase_domain() {
-        assert_eq!(
-            lookup_domain(" Ada@Example.ORG ").as_deref(),
-            Some("example.org")
-        );
-        assert_eq!(lookup_domain("ada@localhost"), None);
-        assert_eq!(lookup_domain("ada"), None);
-        assert_eq!(lookup_domain("ada@example.org."), None);
-    }
-
-    #[test]
-    fn found_servers_become_the_form_s_servers_for_its_protocol() {
-        let discovery = Discovery {
+    fn imap_servers() -> Discovery {
+        Discovery {
             source: Source::Provider,
             trusted: true,
             mail_host: None,
@@ -373,7 +532,23 @@ mod tests {
             jmap: None,
             caldav: None,
             carddav: None,
-        };
+        }
+    }
+
+    #[test]
+    fn addresses_are_looked_up_by_their_lowercase_domain() {
+        assert_eq!(
+            lookup_domain(" Ada@Example.ORG ").as_deref(),
+            Some("example.org")
+        );
+        assert_eq!(lookup_domain("ada@localhost"), None);
+        assert_eq!(lookup_domain("ada"), None);
+        assert_eq!(lookup_domain("ada@example.org."), None);
+    }
+
+    #[test]
+    fn found_servers_become_the_form_s_servers_for_its_protocol() {
+        let discovery = imap_servers();
         let (config, username) =
             transport("ada@example.org", MailProtocol::Imap, &discovery).unwrap();
         assert_eq!(
@@ -397,45 +572,192 @@ mod tests {
         assert!(transport("ada@example.org", MailProtocol::Pop3, &discovery).is_none());
     }
 
+    fn headless() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let platform = crate::mail_window_tests::Headless(window);
+        slint::platform::set_platform(Box::new(platform)).unwrap();
+    }
+
+    /// A new account's form, on the welcome screen, for ada@example.com. What
+    /// it connects with is kept, protocol first and JMAP address last.
+    fn new_form() -> (AppWindow, Rc<RefCell<Vec<[String; 3]>>>) {
+        let app = AppWindow::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1320, 1600));
+        app.set_startup_ready(true);
+        app.show().unwrap();
+        press(&app, "Connect another provider");
+        app.set_account_email("ada@example.com".into());
+        app.set_account_password("secret".into());
+        let connected = Rc::new(RefCell::new(Vec::new()));
+        let record = connected.clone();
+        app.on_add_password_account(move |protocol, _, _, _, jmap, imap, _, _, _| {
+            record
+                .borrow_mut()
+                .push([protocol, imap, jmap].map(String::from));
+        });
+        (app, connected)
+    }
+
+    /// The form waits for its lookup.
+    fn look_up(app: &AppWindow) {
+        FORM.with_borrow_mut(|form| {
+            form.found = Some(Found {
+                domain: "example.com".into(),
+                ..Found::default()
+            });
+        });
+        app.global::<AccountDiscovery>().set_state("looking".into());
+    }
+
+    fn servers_arrive(app: &AppWindow, servers: Option<Discovery>) {
+        arrive(app, "ada@example.com", |found| {
+            found.servers = Some(servers)
+        });
+    }
+
+    fn jmap_arrives(app: &AppWindow, jmap: Option<JmapDiscovery>) {
+        arrive(app, "ada@example.com", |found| found.jmap = Some(jmap));
+    }
+
+    fn state(app: &AppWindow) -> String {
+        app.global::<AccountDiscovery>().get_state().into()
+    }
+
+    fn jmap(url: &str, source: DavSource) -> JmapDiscovery {
+        JmapDiscovery {
+            url: url.into(),
+            username: None,
+            source,
+            trusted: true,
+            host: None,
+            checked: true,
+            bases: Vec::new(),
+        }
+    }
+
+    /// A server DNS places outside the address's domain.
+    fn outside(url: &str, host: &str) -> JmapDiscovery {
+        JmapDiscovery {
+            trusted: false,
+            checked: false,
+            host: Some(host.into()),
+            ..jmap(url, DavSource::Dns)
+        }
+    }
+
+    /// The JMAP form connects only once its address stands in the field, and
+    /// once the person has confirmed a server that could be anyone's.
+    #[test]
+    fn no_password_goes_out_before_the_jmap_address_is_settled() {
+        headless();
+        let (app, connected) = new_form();
+        let connect = || {
+            press(&app, "Connect account");
+            connected.borrow_mut().pop()
+        };
+        app.set_account_protocol("jmap".into());
+        look_up(&app);
+        assert_eq!(connect(), None, "the lookup still runs");
+        servers_arrive(&app, None);
+        assert_eq!(state(&app), "looking");
+        assert_eq!(connect(), None, "the lookup still runs");
+
+        let found = outside("https://jmap.hoster.example", "hoster.example");
+        jmap_arrives(&app, Some(found.clone()));
+        assert_eq!(app.get_jmap_url(), "https://jmap.hoster.example");
+        assert_eq!(connect(), None, "not confirmed");
+        press(&app, "I checked this server and trust it");
+        assert_eq!(connect(), None, "not asked yet");
+        app.global::<AccountDiscovery>()
+            .set_state("checking".into());
+        assert_eq!(connect(), None, "being asked");
+
+        // It leads to a server of another domain, which is shown first.
+        let other = JmapDiscovery {
+            checked: true,
+            ..outside("https://api.other.example", "other.example")
+        };
+        apply_check(&app, &found, Some(other));
+        assert_eq!(app.get_jmap_url(), "https://api.other.example");
+        assert_eq!(connect(), None, "another server");
+        press(&app, "I checked this server and trust it");
+        assert_eq!(
+            connect().unwrap(),
+            ["jmap", "", "https://api.other.example"]
+        );
+
+        // One of the same domain is shown, and needs no second tick.
+        let same = JmapDiscovery {
+            url: "https://api.hoster.example".into(),
+            checked: true,
+            ..found.clone()
+        };
+        apply_check(&app, &found, Some(same));
+        assert_eq!(
+            connect().unwrap(),
+            ["jmap", "", "https://api.hoster.example"]
+        );
+
+        // Without a JMAP server there the address goes again.
+        apply_check(&app, &found, None);
+        assert_eq!(app.get_jmap_url(), "");
+        assert_eq!(state(&app), "none");
+        app.hide().unwrap();
+    }
+
+    /// A slow JMAP server holds up neither the other servers nor a person who
+    /// types an address.
+    #[test]
+    fn a_slow_jmap_server_holds_up_nobody() {
+        headless();
+        let (app, connected) = new_form();
+        look_up(&app);
+        servers_arrive(&app, Some(imap_servers()));
+        assert_eq!(state(&app), "found");
+        assert_eq!(app.get_incoming_host(), "imap.example.org");
+        app.set_account_username("ada lovelace".into());
+        app.global::<AccountDiscovery>().set_confirmed(true);
+        jmap_arrives(&app, Some(jmap("https://jmap.example.com", DavSource::Dns)));
+        assert_eq!(app.get_account_username(), "ada lovelace");
+        assert_eq!(app.get_jmap_url(), "");
+        assert!(app.global::<AccountDiscovery>().get_confirmed());
+
+        app.set_account_protocol("jmap".into());
+        look_up(&app);
+        app.set_jmap_url("https://mail.example.net".into());
+        press(&app, "Connect account");
+        assert_eq!(
+            connected.borrow_mut().pop().unwrap()[2],
+            "https://mail.example.net"
+        );
+        jmap_arrives(&app, Some(jmap("https://jmap.example.com", DavSource::Dns)));
+        assert_eq!(app.get_jmap_url(), "https://mail.example.net");
+        assert_eq!(state(&app), "");
+        app.hide().unwrap();
+    }
+
+    #[test]
+    fn every_source_has_a_name() {
+        let names = [
+            DavSource::Config(Source::Provider),
+            DavSource::Config(Source::Database),
+            DavSource::Config(Source::MailHost),
+            DavSource::Dns,
+            DavSource::WellKnown,
+        ]
+        .map(source_name);
+        assert_eq!(
+            names,
+            ["provider", "database", "mail-host", "dns", "website"]
+        );
+    }
+
     /// Settings and the welcome screen connect every Google address with
     /// Gmail's servers, a Google Workspace one on its own domain as well,
     /// also after another form had servers of its own (#1719).
     #[test]
     fn the_gmail_form_connects_with_gmails_servers() {
-        use super::*;
-        use i_slint_core::accessibility::{
-            AccessibilityAction, AccessibleStringProperty, SupportedAccessibilityAction,
-        };
-        use i_slint_core::item_tree::ItemRc;
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        use std::ops::ControlFlow;
-
-        /// Presses the last shown control with this label, which is the open
-        /// form's. Hidden ones only measure the labels.
-        fn press(app: &AppWindow, label: &str) {
-            slint::platform::update_timers_and_animations();
-            let window = i_slint_core::window::WindowInner::from_pub(app.window());
-            let mut last = None;
-            let _ = ItemRc::new_root(window.component()).visit_descendants(|item| {
-                let named = item.accessible_string_property(AccessibleStringProperty::Label);
-                if named.as_deref() == Some(label)
-                    && item.is_visible()
-                    && item
-                        .supported_accessibility_actions()
-                        .contains(SupportedAccessibilityAction::Default)
-                {
-                    last = Some(item.clone());
-                }
-                ControlFlow::<()>::Continue(())
-            });
-            last.unwrap_or_else(|| panic!("no control is called {label:?}"))
-                .accessible_action(&AccessibilityAction::Default);
-            slint::platform::update_timers_and_animations();
-        }
-
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        let platform = crate::mail_window_tests::Headless(window);
-        slint::platform::set_platform(Box::new(platform)).unwrap();
+        headless();
         for (settings, other, gmail, leave) in [
             (true, "Add mail account", "Add Gmail", "Cancel"),
             (

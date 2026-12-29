@@ -672,3 +672,77 @@ fn a_new_account_asks_for_its_sender_name() {
     assert!(shows_label(ui.window(), "SMTP server"));
     assert!(name_field(ui.window()).is_none());
 }
+
+/// With JMAP chosen, the forms in Settings and on the welcome screen say where
+/// the server's address came from, and never speak of several servers (#2001).
+#[test]
+fn a_jmap_form_says_where_its_address_comes_from() {
+    slint::platform::set_platform(Box::new(Headless)).unwrap();
+    for (settings, open) in [
+        (true, "Add mail account"),
+        (false, "Connect another provider"),
+    ] {
+        let app = AppWindow::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1320, 1600));
+        app.set_startup_ready(true);
+        if settings {
+            // With mail there is no welcome screen.
+            app.global::<LocalMailUi>().set_account_id(1);
+            app.set_settings_tab("Accounts".into());
+            app.invoke_open_settings();
+        }
+        app.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        press(app.window(), open);
+        slint::platform::update_timers_and_animations();
+        press(app.window(), "JMAP");
+        let lookup = app.global::<AccountDiscovery>();
+        lookup.set_domain("example.com".into());
+        lookup.set_mail_host("hoster.example".into());
+        lookup.set_jmap(true);
+        for (state, source, trusted, text) in [
+            (
+                "none",
+                "",
+                true,
+                "No JMAP server was found for example.com. Your provider's help pages give its address.",
+            ),
+            (
+                "found",
+                "provider",
+                true,
+                "The server address is filled in from example.com's own configuration.",
+            ),
+            (
+                "found",
+                "dns",
+                true,
+                "The server address is filled in from example.com's DNS records.",
+            ),
+            (
+                "found",
+                "website",
+                true,
+                "The server address is filled in from example.com's website.",
+            ),
+            (
+                "found",
+                "dns",
+                false,
+                "example.com's DNS records point to a server at hoster.example. DNS answers can be forged, so check the address before connecting.",
+            ),
+        ] {
+            lookup.set_source(source.into());
+            lookup.set_trusted(trusted);
+            lookup.set_state(state.into());
+            slint::platform::update_timers_and_animations();
+            assert!(shows_label(app.window(), text), "{open}: {text}");
+            assert_eq!(
+                shows_label(app.window(), "I checked this server and trust it"),
+                !trusted,
+                "{open}: {text}"
+            );
+        }
+        app.hide().unwrap();
+    }
+}

@@ -12,9 +12,9 @@ use super::{Discovery, Source, split_address};
 use crate::net::dns;
 use crate::net::proxy::{self, Owner};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// As many redirects as the DAV connections themselves follow.
-const MAX_REDIRECTS: usize = 5;
+pub(super) const MAX_REDIRECTS: usize = 5;
 
 /// The service a connection syncs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl DavService {
     }
 }
 
-/// Where a calendar or contacts server's address came from.
+/// Where a calendar, contacts or JMAP server's address came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DavSource {
     /// A configuration file, from where `Source` says.
@@ -71,7 +71,7 @@ pub struct DavDiscovery {
     pub host: Option<String>,
 }
 
-type Pending<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
+pub(super) type Pending<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
 
 /// The lookups the bootstrapping makes, apart for tests.
 pub(crate) struct Lookups<'a> {
@@ -192,7 +192,7 @@ fn from_config(discovery: &Discovery, service: DavService) -> Option<DavDiscover
 }
 
 /// Whether `host` is `domain` or a name under it.
-fn in_domain(host: &str, domain: &str) -> bool {
+pub(super) fn in_domain(host: &str, domain: &str) -> bool {
     host == domain
         || host
             .strip_suffix(domain)
@@ -200,11 +200,11 @@ fn in_domain(host: &str, domain: &str) -> bool {
 }
 
 /// The registrable domain of `host`, or the host itself.
-fn registrable(host: &str) -> String {
+pub(super) fn registrable(host: &str) -> String {
     psl::domain_str(host).unwrap_or(host).to_owned()
 }
 
-fn probe_client() -> reqwest::Result<reqwest::Client> {
+pub(super) fn probe_client() -> reqwest::Result<reqwest::Client> {
     proxy::http_builder(Owner::App)
         // Each redirect is checked and followed below.
         .redirect(reqwest::redirect::Policy::none())

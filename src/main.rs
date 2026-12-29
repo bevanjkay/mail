@@ -8661,13 +8661,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     dav_discovery::install(&app, &state, &runtime);
     sender_name::install(&app, &runtime);
 
-    let gmail_form = app.as_weak();
-    app.global::<AccountDiscovery>().on_use_gmail_servers(move || {
-        if let Some(app) = gmail_form.upgrade() {
-            account_discovery::use_gmail_servers(&app);
-        }
-    });
-
+    account_discovery::install(&app, &runtime);
     let suggestion_app = app.as_weak();
     let suggestion_state = Rc::clone(&state);
     let suggestion_runtime = runtime.clone();

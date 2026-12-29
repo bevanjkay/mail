@@ -125,6 +125,7 @@ export component OnboardingView inherits Rectangle {
     private property <bool> account-form-valid: root.filled(root.account-email, "address")
         && root.filled(root.account-password, "password")
         && AccountDiscovery.ready
+        && !AccountDiscovery.waits(root.account-protocol, root.jmap-url)
         && (!root.has-servers || (
             root.filled(root.incoming-host, "incoming-host")
             && root.filled(root.incoming-port, "incoming-port")
@@ -166,6 +167,7 @@ export component OnboardingView inherits Rectangle {
         NewSenderName.start();
         AccountDiscovery.state = "";
         AccountDiscovery.confirmed = false;
+        AccountDiscovery.stop();
         root.account-username = "";
         root.account-password = "";
         root.account-protocol = "imap";
