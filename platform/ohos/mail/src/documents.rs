@@ -6,7 +6,7 @@
 //! side never touches content-provider URIs. Request cancellation and timeouts
 //! are handled inside the bridge (`PendingGuard`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use flectar_mail::documents::{DocumentDialog, DocumentFuture, DocumentProvider, ImportedDocument};
 
@@ -14,7 +14,8 @@ use flectar_mail::documents::{DocumentDialog, DocumentFuture, DocumentProvider, 
 pub(super) struct OhosDocuments;
 
 impl OhosDocuments {
-    /// A file the page copied into the app cache, from the picker or a drop.
+    /// A file the page copied into the app cache, from the picker, a drop or
+    /// a share.
     pub(super) fn imported(file: super::bridge::PickedFile) -> ImportedDocument {
         // The page staged a copy in the app cache; deleting it once the core
         // is done mirrors the Android provider. The display name is metadata
@@ -50,6 +51,20 @@ impl DocumentProvider for OhosDocuments {
         })
     }
 
+    fn copy_shared(
+        &self,
+        files: Vec<String>,
+        limit: usize,
+    ) -> DocumentFuture<Vec<ImportedDocument>> {
+        Box::pin(async move {
+            if files.len() > limit {
+                return Err(format!("Choose at most {limit} files."));
+            }
+            let files = super::bridge::copy_shared(&files).await?;
+            Ok(files.into_iter().map(Self::imported).collect())
+        })
+    }
+
     fn export(&self, path: PathBuf, name: String) -> DocumentFuture<bool> {
         Box::pin(async move {
             let source = path.to_string_lossy().into_owned();
@@ -58,49 +73,6 @@ impl DocumentProvider for OhosDocuments {
                 Some(_destination) => Ok(true),
                 None => Ok(false),
             }
-        })
-    }
-
-    /// Files another app shared arrive already copied into the app cache by
-    /// the ArkTS page, so `files` are those cache paths. Keep only `limit` of
-    /// them and remove the rest so a refused share does not leave copies.
-    fn copy_shared(
-        &self,
-        files: Vec<String>,
-        limit: usize,
-    ) -> DocumentFuture<Vec<ImportedDocument>> {
-        Box::pin(async move {
-            // The page copies shared files into its UIAbility cache
-            // (`context.cacheDir`), while the native side also has its own app
-            // cache; accept either imports directory so both layouts work.
-            let imports = [
-                Path::new(super::APP_CACHE_ROOT).join("imports"),
-                Path::new(super::ABILITY_CACHE_ROOT).join("imports"),
-            ];
-            let mut kept = Vec::new();
-            for file in files {
-                let path = PathBuf::from(&file);
-                let allowed = path.is_absolute()
-                    && imports.iter().any(|root| path.starts_with(root))
-                    && path.is_file();
-                if allowed && kept.len() < limit {
-                    let name = super::bridge::take_shared_name(&file).or_else(|| {
-                        path.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                    });
-                    let document = ImportedDocument::temporary(path, move |path| {
-                        let _ = std::fs::remove_file(&path);
-                    });
-                    kept.push(match name {
-                        Some(name) => document.with_name(name),
-                        None => document,
-                    });
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = super::bridge::take_shared_name(&file);
-                }
-            }
-            Ok(kept)
         })
     }
 }

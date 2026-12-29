@@ -368,6 +368,7 @@ rm -rf "$WORK_SHELL/build" "$WORK_SHELL/entry/build" "$WORK_SHELL/entry/libs" "$
 # has none, and an IDE build's copies must not come along.
 rm -f "$WORK_SHELL/entry/src/main/ets/pages/Index.ets" \
     "$WORK_SHELL/entry/src/main/ets/pages/ScanQr.ets" \
+    "$WORK_SHELL/entry/src/main/ets/pages/SharedData.ets" \
     "$WORK_SHELL/entry/src/main/ets/pages/FileStaging.ets"
 mkdir -p "$WORK_SHELL/entry/src/main/ets/pages"
 SHELL_DIR="$WORK_SHELL"
@@ -476,6 +477,8 @@ stage_notices() {
 # (HarmonyOS uses Scan Kit, OpenHarmony reports it unavailable), and the
 # shared bounded-copy helper.
 cp "$SHELL_DIR/page-templates/Index.$APP.ets" "$SHELL_DIR/entry/src/main/ets/pages/Index.ets"
+# The ability, which both apps have, reads what another app shared with it.
+cp "$SHELL_DIR/page-templates/SharedData.$SCAN_KIT.ets" "$SHELL_DIR/entry/src/main/ets/pages/SharedData.ets"
 if [ "$APP" = mail ]; then
     cp "$SHELL_DIR/page-templates/ScanQr.$SCAN_KIT.ets" "$SHELL_DIR/entry/src/main/ets/pages/ScanQr.ets"
     cp "$SHELL_DIR/page-templates/FileStaging.ets" "$SHELL_DIR/entry/src/main/ets/pages/FileStaging.ets"

@@ -39,7 +39,7 @@ must use the aliases.
 | `backend/` | `slint-ohos-backend`: Slint `Platform`/`WindowAdapter` for a single XComponent window. femtovg/wgpu renderer (EGL/GLES) with the software renderer as fallback, input translation, IME hooks, clipboard, system fonts. |
 | `mail/` | `flectar-mail-ohos` cdylib: NAPI module that builds the `PlatformContext` (app-private paths, `DocumentProvider` over the ArkTS pickers, Asset Store credential store, browser OAuth broker), starts the application, and exposes the ArkTS bridge (file pickers, clipboard, IME text, external links). |
 | `demo/` | `slint-ohos-demo`: minimal cdylib used as a smoke target for backend changes. |
-| `shell/` | DevEco shell project (ArkTS). `page-templates/Index.mail.ets` is the real app page and `page-templates/Index.demo.ets` the demo page; `page-templates/ScanQr.harmony.ets` and `ScanQr.openharmony.ets` are the scanner implementations, and `FileStaging.ets` is the shared bounded copy helper. `build-hap.sh` copies the selected templates to `shell/entry/src/main/ets/pages/`. |
+| `shell/` | DevEco shell project (ArkTS). `page-templates/Index.mail.ets` is the real app page and `page-templates/Index.demo.ets` the demo page; `page-templates/ScanQr.harmony.ets` and `ScanQr.openharmony.ets` are the scanner implementations, `SharedData.harmony.ets` and `SharedData.openharmony.ets` read what another app shared, and `FileStaging.ets` is the shared bounded copy helper. `build-hap.sh` copies the selected templates to `shell/entry/src/main/ets/pages/`. |
 | `scripts/env.sh` | Environment: SDK paths, `hdc`, `hap-sign-tool`, `LD_LIBRARY_PATH` for lld. Source it before any `cargo` command in this workspace. |
 | `scripts/build-hap.sh` | End-to-end build: Rust cdylib → ArkTS `modules.abc` → hap staging → resources → signing. `APP=mail` or `APP=demo`; `SCAN_KIT=harmony`, `openharmony` or `auto`; `PACKAGE=app` for AppGallery's package. |
 | `scripts/check-app.py` | Reads AppGallery's package back before it is signed. |
@@ -289,18 +289,15 @@ hand packing necessary — they are handled (and asserted) in the script, do not
 - **Notification actions**: a button starts the app's `EntryAbility` with the
   action payload; OHOS has no public static-subscriber API to run it without
   the window, so the action is performed as the window opens.
-- **Share target**: `EntryAbility` accepts `ohos.want.action.sendData` and
-  `sendMultipleData` with text and/or file URIs (documented Share Kit
-  `ohos.extra.param.key.share_text`, `ability.params.stream` and common
-  aliases). The manifest declares file shares with `scheme: 'file'` and UTDs
-  such as `general.file`/`general.object`/`general.text`, separately from the
-  type-only skill, so the system share sheet lists the app on API 22. The page
-  stages file URIs into its UIAbility cache (`context.cacheDir/imports`) within
-  the same single-file/free-space limits as picked attachments, then sends the
-  payload to the native `sharedReceived` hook; `OhosDocuments::copy_shared`
-  accepts both that cache and the native app cache and hands the staged copies
-  to the shared composer flow. Files are deleted when the message no longer
-  needs them.
+- **Share target**: another app's share of a text, a link or files starts a new
+  message. `EntryAbility` accepts `ohos.want.action.sendData` and
+  `sendMultipleData`. HarmonyOS builds read the share with Share Kit's
+  `getSharedData`, OpenHarmony builds read the Want (`SharedData.*.ets`). The
+  page passes the files' addresses to the shared app, which asks for copies
+  once the message is open (`OhosDocuments::copy_shared`), as on Android. Only
+  addresses of files that another app hands over are opened. In the manifest,
+  file shares have the scheme `file` and a type each, apart from the skill
+  with types alone, so that the share sheet lists the app on API 22 too.
 - **System pickers**: the document picker opens in a window over the
   XComponent without hiding it, and frames presented into the covered surface
   leave the window unresponsive once the picker closes. Each pending picker

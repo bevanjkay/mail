@@ -23,6 +23,7 @@ use flectar_mail::flectar_mail_core::accounts::credentials::{CredentialStore, Sl
 use flectar_mail::flectar_mail_core::error::{CoreError, Result as CoreResult};
 use slint_ohos_backend::ffi::{self, napi_env, napi_value};
 
+mod addresses;
 mod bridge;
 mod device;
 mod documents;
@@ -44,10 +45,6 @@ const MODULE_NAME: &[u8] = b"flectar_mail_ohos\0";
 /// App-private roots as seen from inside the app process (sandbox paths).
 const APP_DATA_ROOT: &str = "/data/storage/el2/base/files";
 const APP_CACHE_ROOT: &str = "/data/storage/el2/base/cache";
-
-/// `UIAbilityContext.cacheDir` on HarmonyOS; ArkTS stages picked and shared
-/// files in `imports` here, separate from the native app cache above.
-const ABILITY_CACHE_ROOT: &str = "/data/storage/el2/base/haps/entry/cache";
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -357,6 +354,10 @@ unsafe fn register_module_functions(env: napi_env, exports: napi_value) {
             (
                 &b"dropFailed\0"[..],
                 bridge::drop_failed_napi as ffi::napi_callback,
+            ),
+            (
+                &b"handsOverFile\0"[..],
+                bridge::hands_over_file as ffi::napi_callback,
             ),
             #[cfg(not(feature = "scan-kit"))]
             (
