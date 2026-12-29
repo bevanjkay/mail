@@ -855,6 +855,36 @@ pub(super) unsafe extern "C" fn files_dropped_napi(
     }
 }
 
+/// `handsOverFile(address, ownBundle)` from the ArkTS page: whether the
+/// address names a file that another app hands over.
+pub(super) unsafe extern "C" fn hands_over_file(
+    env: napi_env,
+    info: ffi::napi_callback_info,
+) -> napi_value {
+    // SAFETY: live `env`/`info` from the NAPI runtime; `argv` holds the two
+    // expected strings.
+    unsafe {
+        let mut argc: usize = 2;
+        let mut argv: [napi_value; 2] = [core::ptr::null_mut(); 2];
+        let rc = ffi::napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            argv.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        let accepted = rc == ffi::NAPI_OK
+            && argc >= 2
+            && read_string(env, argv[0])
+                .zip(read_string(env, argv[1]))
+                .is_some_and(|(address, own)| {
+                    super::addresses::names_a_handed_over_file(&address, &own)
+                });
+        boolean(env, accepted)
+    }
+}
+
 /// `findQrCode(requestId, pixels, width, height)` from the ArkTS page: ends the
 /// scan with the QR code in a decoded picture. The pixels are copied during
 /// the call, and the search runs on a thread of its own, so the page goes on

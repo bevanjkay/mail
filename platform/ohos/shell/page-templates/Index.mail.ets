@@ -133,6 +133,7 @@ interface FlectarNativeModule {
   dragHover?: (hovering: boolean) => void;
   filesDropped?: (filesJson: string) => void;
   dropFailed?: (message: string) => void;
+  handsOverFile?: (address: string, ownBundle: string) => boolean;
   findQrCode?: (requestId: number, pixels: ArrayBuffer, width: number, height: number) => void;
 }
 
@@ -1002,9 +1003,13 @@ struct Index {
       event.setResult(DragResult.DRAG_FAILED);
       return;
     }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const opened: DroppedFile[] = [];
     try {
       for (const uri of uris) {
+        if (this.nativeModule?.handsOverFile?.(uri, context.applicationInfo.name) !== true) {
+          throw new Error('No such file or directory');
+        }
         const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
         opened.push({ file: file, name: this.pickerDisplayName(uri) });
       }
