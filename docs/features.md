@@ -440,6 +440,11 @@ domain isn't contacted until you tick **I checked this server and trust it**.
 Flectar Mail then asks it whether it is a JMAP server, and shows the address
 that gets your password before you can connect.
 
+IMAP stays chosen when a domain has both, and **Use JMAP** under the address
+changes the form over. JMAP may need a different password there, or an API token.
+A domain with only a JMAP server gets the JMAP form. Once you have pressed one of
+the account types or typed a server yourself, the form stays as you set it.
+
 Adding a CalDAV calendar or connecting CardDAV contacts to one of these accounts
 fills in the server address the same way. The provider's configuration file
 comes first, then the domain's CalDAV or CardDAV records in DNS (RFC 6764), and

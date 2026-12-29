@@ -7,7 +7,8 @@
 //!
 //! The domain's JMAP server is looked up beside the mail servers, which
 //! never wait for it. The form shows the host that takes the password before
-//! it can connect.
+//! it can connect. IMAP stays chosen, with an offer to change to JMAP, unless
+//! the domain has no other incoming server.
 
 use super::*;
 use flectar_mail_core::accounts::autoconfig::{self, DavSource, Discovery, JmapDiscovery, Source};
@@ -34,6 +35,9 @@ struct Form {
     jmap_url: Option<String>,
     /// What was found for the last domain looked up.
     found: Option<Found>,
+    /// The lookup changed the form from IMAP to the protocol of the only
+    /// server it found.
+    switched: bool,
 }
 
 /// What the lookups found for a domain. The outer `None` stands for a
@@ -98,6 +102,8 @@ pub(super) fn suggest(
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let notice = app.global::<AccountDiscovery>();
     notice.set_confirmed(false);
+    notice.set_offers_jmap(false);
+    switch_back(app, email);
     let Some(protocol) = form_protocol(app) else {
         notice.set_state("".into());
         return;
@@ -168,19 +174,64 @@ pub(super) fn suggest(
     });
 }
 
+/// Changes the form to the protocol of the only server found.
+fn switch(app: &AppWindow, protocol: MailProtocol) {
+    app.set_account_protocol(protocol.as_str().into());
+    FORM.with_borrow_mut(|form| form.switched = true);
+}
+
+/// Returns to IMAP for an address of another domain, when the lookup for the
+/// one before changed the protocol by itself.
+fn switch_back(app: &AppWindow, email: &str) {
+    let domain = lookup_domain(email);
+    let other_domain = FORM.with_borrow(|form| {
+        let found = form.found.as_ref().map(|found| found.domain.as_str());
+        form.switched && found != domain.as_deref()
+    });
+    if !other_domain {
+        return;
+    }
+    FORM.with_borrow_mut(|form| form.switched = false);
+    let Some(protocol) = form_protocol(app) else {
+        return;
+    };
+    if app.global::<AccountDiscovery>().get_protocol_chosen() || !takes_suggestion(app, protocol) {
+        return;
+    }
+    clear(app);
+    app.set_account_protocol("imap".into());
+    app.set_incoming_port(standard_incoming_port(MailProtocol::Imap).into());
+}
+
 /// Keeps a result for the address looked up, and shows it if the form still
-/// waits for one. What it shows already stays as it is.
+/// waits for one. What it shows already stays as it is, apart from the offer
+/// of JMAP.
 fn arrive(app: &AppWindow, email: &str, put: impl FnOnce(&mut Found)) {
     let found = FORM.with_borrow_mut(|form| {
         let found = form.found.as_mut()?;
         put(found);
         Some(found.clone())
     });
-    if let Some(found) = found
-        && app.global::<AccountDiscovery>().get_state() == "looking"
-    {
-        apply(app, email, &found);
+    let Some(found) = found else {
+        return;
+    };
+    match app.global::<AccountDiscovery>().get_state().as_str() {
+        "looking" => apply(app, email, &found),
+        "found" => offer_jmap(app, &found),
+        _ => {}
     }
+}
+
+/// Offers JMAP in a form filled in with other servers, until the person has
+/// chosen a protocol or entered servers of their own.
+fn offer_jmap(app: &AppWindow, found: &Found) {
+    let notice = app.global::<AccountDiscovery>();
+    let offers = !notice.get_protocol_chosen()
+        && matches!(found.jmap, Some(Some(_)))
+        && form_protocol(app).is_some_and(|protocol| {
+            protocol != MailProtocol::Jmap && takes_suggestion(app, protocol)
+        });
+    notice.set_offers_jmap(offers);
 }
 
 /// The form's protocol, when its servers can be suggested.
@@ -271,14 +322,16 @@ fn apply(app: &AppWindow, email: &str, found: &Found) {
         return;
     };
     notice.set_jmap(false);
+    let chosen = notice.get_protocol_chosen();
     let filled = servers.as_ref().filter(|discovery| {
-        // A provider with only POP3 gets a POP3 form, as the person hasn't
-        // chosen servers of their own yet.
+        // A provider with only POP3 gets a POP3 form, unless the person
+        // chose the protocol.
         let protocol = if discovery.incoming(protocol).is_none()
             && protocol == MailProtocol::Imap
             && discovery.pop3.is_some()
+            && !chosen
         {
-            app.set_account_protocol("pop3".into());
+            switch(app, MailProtocol::Pop3);
             MailProtocol::Pop3
         } else {
             protocol
@@ -289,7 +342,15 @@ fn apply(app: &AppWindow, email: &str, found: &Found) {
         })
     });
     let Some(discovery) = filled else {
-        notice.set_state("none".into());
+        // Likewise one with only JMAP, once that lookup is through.
+        match &found.jmap {
+            None if !chosen => notice.set_state("looking".into()),
+            Some(Some(jmap)) if !chosen && protocol == MailProtocol::Imap => {
+                switch(app, MailProtocol::Jmap);
+                fill_jmap(app, email, jmap);
+            }
+            _ => notice.set_state("none".into()),
+        }
         return;
     };
     notice.set_source(source_name(DavSource::Config(discovery.source)).into());
@@ -298,6 +359,7 @@ fn apply(app: &AppWindow, email: &str, found: &Found) {
     notice.set_checked(true);
     notice.set_confirmed(false);
     notice.set_state("found".into());
+    offer_jmap(app, found);
 }
 
 /// Fills in the JMAP server found, and says where it came from.
@@ -733,6 +795,164 @@ mod tests {
         jmap_arrives(&app, Some(jmap("https://jmap.example.com", DavSource::Dns)));
         assert_eq!(app.get_jmap_url(), "https://mail.example.net");
         assert_eq!(state(&app), "");
+        app.hide().unwrap();
+    }
+
+    /// Suggests servers as the app does. The runtime never runs, so nothing is
+    /// looked up.
+    fn suggest_without_lookups(app: &AppWindow) -> tokio::runtime::Runtime {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (form, handle) = (app.as_weak(), runtime.handle().clone());
+        app.on_suggest_account_settings(move |email| {
+            suggest(&form.unwrap(), &[], &email, &handle);
+        });
+        runtime
+    }
+
+    /// A corrected address starts with IMAP again, unless the person chose
+    /// the protocol.
+    #[test]
+    fn another_domain_starts_with_imap_again() {
+        headless();
+        let (app, _) = new_form();
+        let _runtime = suggest_without_lookups(&app);
+        let only_jmap = || {
+            look_up(&app);
+            servers_arrive(&app, None);
+            jmap_arrives(
+                &app,
+                Some(jmap("https://jmap.example.com", DavSource::WellKnown)),
+            );
+        };
+        only_jmap();
+        assert_eq!(protocol(&app), "jmap");
+        app.invoke_suggest_account_settings("bob@example.com".into());
+        assert_eq!(protocol(&app), "jmap", "the same domain");
+        app.invoke_suggest_account_settings("ada@example.org".into());
+        assert_eq!(protocol(&app), "imap");
+        assert_eq!(app.get_jmap_url(), "");
+        assert_eq!(state(&app), "looking");
+
+        only_jmap();
+        press(&app, "JMAP");
+        app.invoke_suggest_account_settings("ada@example.org".into());
+        assert_eq!(protocol(&app), "jmap", "chosen by the person");
+        app.hide().unwrap();
+    }
+
+    fn protocol(app: &AppWindow) -> String {
+        app.get_account_protocol().into()
+    }
+
+    /// IMAP stays chosen where a domain has both, and one press changes the
+    /// form to JMAP.
+    #[test]
+    fn jmap_is_offered_beside_the_other_servers() {
+        headless();
+        let (app, connected) = new_form();
+        let _runtime = suggest_without_lookups(&app);
+        let offers = || app.global::<AccountDiscovery>().get_offers_jmap();
+        let found = jmap("https://jmap.example.com", DavSource::Dns);
+        look_up(&app);
+        servers_arrive(&app, Some(imap_servers()));
+        assert!(!offers());
+        app.set_account_username("ada lovelace".into());
+        app.global::<AccountDiscovery>().set_confirmed(true);
+        jmap_arrives(&app, Some(found));
+        assert!(offers());
+        assert_eq!(protocol(&app), "imap");
+        assert_eq!(app.get_incoming_host(), "imap.example.org");
+        assert_eq!(app.get_account_username(), "ada lovelace");
+        assert!(app.global::<AccountDiscovery>().get_confirmed());
+
+        press(&app, "Use JMAP");
+        assert!(!offers());
+        assert_eq!(protocol(&app), "jmap");
+        assert_eq!(app.get_account_password(), "secret");
+        press(&app, "Connect account");
+        assert_eq!(
+            connected.borrow_mut().pop().unwrap()[2],
+            "https://jmap.example.com"
+        );
+        // Back to IMAP the form has its servers, and doesn't ask again.
+        press(&app, "IMAP");
+        assert_eq!(app.get_incoming_host(), "imap.example.org");
+        assert!(!offers());
+        app.hide().unwrap();
+    }
+
+    /// JMAP is chosen by itself where a domain has nothing else. A POP3 server
+    /// comes before it.
+    #[test]
+    fn jmap_is_chosen_only_without_another_server() {
+        headless();
+        let (app, _) = new_form();
+        let found = jmap("https://jmap.example.com", DavSource::WellKnown);
+        look_up(&app);
+        servers_arrive(&app, None);
+        assert_eq!(state(&app), "looking", "JMAP may still be found");
+        jmap_arrives(&app, Some(found.clone()));
+        assert_eq!(protocol(&app), "jmap");
+        assert_eq!(app.get_jmap_url(), "https://jmap.example.com");
+
+        app.set_account_protocol("imap".into());
+        look_up(&app);
+        servers_arrive(&app, None);
+        jmap_arrives(&app, None);
+        assert_eq!(protocol(&app), "imap");
+        assert_eq!(state(&app), "none");
+
+        look_up(&app);
+        let imap = imap_servers();
+        let pop3 = Discovery {
+            pop3: imap.imap.clone(),
+            imap: None,
+            ..imap
+        };
+        servers_arrive(&app, Some(pop3));
+        jmap_arrives(&app, Some(found));
+        assert_eq!(protocol(&app), "pop3");
+        assert!(app.global::<AccountDiscovery>().get_offers_jmap());
+        app.hide().unwrap();
+    }
+
+    /// Nothing changes under the hands of a person who has chosen a protocol
+    /// or typed a server.
+    #[test]
+    fn a_chosen_protocol_and_typed_servers_stay() {
+        headless();
+        let (app, _) = new_form();
+        let found = jmap("https://jmap.example.com", DavSource::WellKnown);
+        let offers = || app.global::<AccountDiscovery>().get_offers_jmap();
+        press(&app, "IMAP");
+        look_up(&app);
+        servers_arrive(&app, None);
+        assert_eq!(state(&app), "none");
+        jmap_arrives(&app, Some(found.clone()));
+        assert_eq!((protocol(&app).as_str(), offers()), ("imap", false));
+        look_up(&app);
+        servers_arrive(&app, Some(imap_servers()));
+        jmap_arrives(&app, Some(found.clone()));
+        assert_eq!((protocol(&app).as_str(), offers()), ("imap", false));
+
+        // A form that opens anew starts over.
+        press(&app, "Back");
+        press(&app, "Connect another provider");
+        look_up(&app);
+        app.set_incoming_host("mail.example.net".into());
+        servers_arrive(&app, None);
+        jmap_arrives(&app, Some(found.clone()));
+        assert_eq!((protocol(&app).as_str(), offers()), ("imap", false));
+        assert_eq!(app.get_incoming_host(), "mail.example.net");
+
+        app.set_incoming_host("".into());
+        look_up(&app);
+        servers_arrive(&app, Some(imap_servers()));
+        app.set_incoming_host("mail.example.net".into());
+        jmap_arrives(&app, Some(found));
+        assert!(!offers());
         app.hide().unwrap();
     }
 

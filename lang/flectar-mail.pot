@@ -93,6 +93,15 @@ msgid "I checked these servers and trust them"
 msgstr ""
 
 #: ui/account-discovery.slint
+msgid ""
+"{} also has a JMAP server. It may need a different password or an API token."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid "Use JMAP"
+msgstr ""
+
+#: ui/account-discovery.slint
 msgid "Looking up the calendar server for {}…"
 msgstr ""
 

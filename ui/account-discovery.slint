@@ -1,5 +1,6 @@
+import { Button } from "components/button.slint";
 import { CheckBox } from "components/controls.slint";
-import { AppTheme } from "design-system.slint";
+import { AppTheme, LayoutMetrics } from "design-system.slint";
 import { TypeScale } from "typography.slint";
 
 // Server settings looked up from a new account's email address
@@ -23,6 +24,11 @@ export global AccountDiscovery {
     // For "mail-host", that provider's domain, and for "dns", the server's
     // domain when it's outside the address's.
     in property <string> mail-host;
+    // The person pressed one of the form's protocol buttons, so the form
+    // neither changes the protocol nor offers another one.
+    in-out property <bool> protocol-chosen: false;
+    // The domain also has a JMAP server, which the form can change to.
+    in property <bool> offers-jmap: false;
     // Whether the lookup is about the one address of a JMAP server.
     in property <bool> jmap;
     // False when the settings came over plain HTTP, which can be altered on
@@ -49,6 +55,9 @@ export global AccountDiscovery {
 export component AccountDiscoveryNotice inherits VerticalLayout {
     in property <bool> enabled: true;
     in property <color> text-color: AppTheme.body;
+    // Phone buttons are as high as a finger needs.
+    in property <bool> compact: false;
+    callback use-jmap();
     spacing: 6px;
 
     // What the lookup found of a JMAP server, which has one address.
@@ -83,6 +92,28 @@ export component AccountDiscoveryNotice inherits VerticalLayout {
         toggled => {
             AccountDiscovery.confirmed = self.checked;
             if self.checked && !AccountDiscovery.checked { AccountDiscovery.check-server(); }
+        }
+    }
+
+    if AccountDiscovery.state == "found" && AccountDiscovery.offers-jmap : HorizontalLayout {
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: @tr("{} also has a JMAP server. It may need a different password or an API token.", AccountDiscovery.domain);
+            color: root.text-color;
+            font-size: TypeScale.caption;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                enabled: root.enabled;
+                height: root.compact ? LayoutMetrics.touch-target : LayoutMetrics.small-control-height;
+                text: @tr("Use JMAP");
+                clicked => { root.use-jmap(); }
+            }
         }
     }
 }

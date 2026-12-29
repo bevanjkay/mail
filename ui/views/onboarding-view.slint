@@ -167,6 +167,7 @@ export component OnboardingView inherits Rectangle {
         NewSenderName.start();
         AccountDiscovery.state = "";
         AccountDiscovery.confirmed = false;
+        AccountDiscovery.protocol-chosen = false;
         AccountDiscovery.stop();
         root.account-username = "";
         root.account-password = "";
@@ -198,6 +199,7 @@ export component OnboardingView inherits Rectangle {
     }
 
     function choose-protocol(protocol: string) {
+        AccountDiscovery.protocol-chosen = true;
         if MailPorts.is-standard-incoming(root.incoming-port) {
             root.incoming-port = MailPorts.incoming(protocol, root.incoming-security);
         }
@@ -425,7 +427,7 @@ export component OnboardingView inherits Rectangle {
                     value <=> root.account-username;
                     placeholder: root.account-protocol == "exchange" ? @tr("Email address or DOMAIN\\name") : @tr("Username (defaults to email)");
                 }
-                if AccountDiscovery.state != "" : AccountDiscoveryNotice { enabled: !root.account-setup-in-progress; text-color: root.muted-text; }
+                if AccountDiscovery.state != "" : AccountDiscoveryNotice { enabled: !root.account-setup-in-progress; text-color: root.muted-text; compact: root.compact; use-jmap => { root.choose-protocol("jmap"); } }
                 if !root.gmail-app-password : FormField {
                     enabled: !root.account-setup-in-progress;
                     height: 60px;
