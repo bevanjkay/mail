@@ -16,6 +16,8 @@ pub(super) struct Stored {
     pub(super) message_id: String,
     pub(super) flags: Vec<String>,
     pub(super) size: u32,
+    /// Its From and Date headers.
+    pub(super) written: &'static str,
 }
 
 pub(super) fn stored(uid: u32, message_id: &str, flags: &[&str]) -> Stored {
@@ -24,6 +26,7 @@ pub(super) fn stored(uid: u32, message_id: &str, flags: &[&str]) -> Stored {
         message_id: message_id.into(),
         flags: flags.iter().map(|flag| flag.to_string()).collect(),
         size: 100,
+        written: "From: alice@test.dev\r\nDate: Thu, 1 Jan 1970 00:00:01 +0000\r\n",
     }
 }
 
@@ -55,6 +58,15 @@ pub(super) struct Ways {
     pub(super) skipping: BTreeSet<String>,
     /// Messages it copies, but doesn't mark, and says nothing of.
     pub(super) keeping: BTreeSet<String>,
+    /// Messages it says nothing of when it is asked about several.
+    pub(super) concealing: BTreeSet<String>,
+    /// Messages it says nothing of when it is asked for more than the
+    /// Message-ID.
+    pub(super) silent: BTreeSet<String>,
+    /// UIDs that its search by header leaves out.
+    pub(super) unfound: BTreeSet<u32>,
+    /// When it got its mail (INTERNALDATE), if it says so.
+    pub(super) internal_date: Option<&'static str>,
     /// Whether it does anything when it expunges.
     pub(super) expunges: bool,
     /// It carries out the next command that starts this way, and is gone
@@ -79,6 +91,10 @@ impl Default for Ways {
             refusing: BTreeSet::new(),
             skipping: BTreeSet::new(),
             keeping: BTreeSet::new(),
+            concealing: BTreeSet::new(),
+            silent: BTreeSet::new(),
+            unfound: BTreeSet::new(),
+            internal_date: None,
             expunges: true,
             gone_after: None,
             answers_late: None,
@@ -322,23 +338,39 @@ fn respond(
             }
             _ => panic!("unexpected search: {criteria}"),
         };
-        let uids = named(set, &mailboxes[selected.as_str()].1).into_iter();
+        let mut uids = named(set, &mailboxes[selected.as_str()].1);
+        if criteria.starts_with("HEADER ") {
+            uids.retain(|uid| !ways.unfound.contains(uid));
+        }
+        let uids = uids.into_iter();
         let uids = uids.map(|uid| format!(" {uid}")).collect::<String>();
         format!("* SEARCH{uids}\r\n")
     } else if let Some(rest) = command.strip_prefix("UID FETCH ") {
         let (set, _) = rest.split_once(' ').unwrap();
         let messages = &mailboxes[selected.as_str()].1;
         let named = named(set, messages);
+        let only_names = command.contains("(MESSAGE-ID)");
         let mut out = String::new();
         for (index, message) in messages.iter().enumerate() {
-            if named.contains(&message.uid) {
+            if named.contains(&message.uid)
+                && (named.len() == 1 || !is_in(&ways.concealing, message))
+                && (only_names || !is_in(&ways.silent, message))
+            {
+                let date = ways
+                    .internal_date
+                    .map(|date| format!(" INTERNALDATE \"{date}\""))
+                    .unwrap_or_default();
                 let name = match message.message_id.as_str() {
                     "" => String::new(),
                     id => format!("Message-ID: <{id}>\r\n"),
                 };
-                let header = format!("{name}Subject: Plans\r\n\r\n");
+                let rest = match only_names {
+                    true => String::new(),
+                    false => format!("{}Subject: Plans\r\n", message.written),
+                };
+                let header = format!("{name}{rest}\r\n");
                 out += &format!(
-                    "* {} FETCH (UID {} FLAGS ({}) RFC822.SIZE {} BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT)] {{{}}}\r\n{header})\r\n",
+                    "* {} FETCH (UID {} FLAGS ({}) RFC822.SIZE {}{date} BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT)] {{{}}}\r\n{header})\r\n",
                     index + 1,
                     message.uid,
                     message.flags.join(" "),

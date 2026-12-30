@@ -2985,6 +2985,98 @@ pub fn by_uids(
     Ok(found)
 }
 
+/// The UIDs under which messages here other than `id` are in the folder
+/// `folder_id` on the server, as far as they are among `uids`. None stands for
+/// one without a UID that has the Message-ID `bare` too. A message whose move
+/// out of the folder waits is still there.
+pub fn others_named(
+    conn: &Connection,
+    folder_id: i64,
+    id: i64,
+    bare: &str,
+    uids: &[u32],
+) -> Result<Vec<Option<u32>>> {
+    let mut statement = conn.prepare(
+        "WITH there(uid, message_id) AS (
+           SELECT uid, message_id FROM messages WHERE folder_id = ?1 AND id <> ?2
+           UNION ALL
+           SELECT json_extract(a.payload, '$.srcUid'), m.message_id
+           FROM pending_actions a JOIN messages m ON m.id = a.message_id
+           WHERE a.account_id = (SELECT account_id FROM folders WHERE id = ?1)
+             AND a.state IN ('pending', 'inflight')
+             AND a.kind IN ('archive', 'unarchive', 'trash', 'spam', 'not_spam', 'move')
+             AND json_extract(a.payload, '$.srcFolderId') = ?1 AND m.id <> ?2)
+         SELECT uid FROM there
+         WHERE uid IN (SELECT value FROM json_each(?4))
+            OR (COALESCE(uid, 0) <= 0 AND trim(message_id, '<>') = ?3)",
+    )?;
+    let uids = serde_json::to_string(uids).unwrap_or_default();
+    let others = statement.query_map(params![folder_id, id, bare, uids], |row| {
+        let uid = row.get::<_, Option<i64>>(0)?;
+        Ok(uid
+            .and_then(|uid| u32::try_from(uid).ok())
+            .filter(|uid| *uid > 0))
+    })?;
+    Ok(others.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What is known here of a message whose UID isn't, to tell the server's copy
+/// of it from others with its Message-ID.
+#[derive(Debug, Clone)]
+pub struct Unlinked {
+    pub from: String,
+    /// Its Date header, or when the server got it if it has none. Of a
+    /// message sent here, when it went out.
+    pub date: i64,
+    /// The server's size and date of it.
+    pub size: Option<i64>,
+    pub internal_date: Option<i64>,
+    pub is_outgoing: bool,
+}
+
+/// The message `id`, as long as it is in `folder_id` without a UID and no move
+/// of it waits or runs: until that is through, the server has it elsewhere.
+pub fn unlinked_in(conn: &Connection, id: i64, folder_id: i64) -> Result<Option<Unlinked>> {
+    Ok(conn
+        .query_row(
+            "SELECT COALESCE(from_addr, ''), date, size, internal_date, is_outgoing
+             FROM messages
+             WHERE id = ?1 AND folder_id = ?2 AND COALESCE(uid, 0) <= 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM pending_actions
+                 WHERE message_id = ?1 AND state IN ('pending', 'inflight')
+                   AND kind IN ('archive', 'unarchive', 'trash', 'spam', 'not_spam', 'move'))",
+            params![id, folder_id],
+            |row| {
+                Ok(Unlinked {
+                    from: row.get(0)?,
+                    date: row.get(1)?,
+                    size: row.get(2)?,
+                    internal_date: row.get(3)?,
+                    is_outgoing: row.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Notes the server's size and date of its copy of a message sent here. A
+/// draft on the server had others.
+pub fn note_sent_copy(
+    conn: &Connection,
+    id: i64,
+    size: Option<i64>,
+    internal_date: Option<i64>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET size = COALESCE(?2, size),
+                internal_date = COALESCE(?3, internal_date)
+         WHERE id = ?1 AND raw_path LIKE '%.outgoing.eml'",
+        params![id, size, internal_date],
+    )?;
+    Ok(())
+}
+
 pub fn max_uid_in_folder(conn: &Connection, folder_id: i64) -> Result<i64> {
     Ok(conn.query_row(
         "SELECT COALESCE(MAX(uid), 0) FROM messages WHERE folder_id = ?1",

@@ -5257,6 +5257,11 @@ fn store_known_plan(
     Ok(Some(thread_id))
 }
 
+/// Notes what the server says of its copy of the message `id` in Sent.
+fn note_sent_copy(conn: &rusqlite::Connection, id: i64, copy: &FetchedHeader) -> Result<()> {
+    repo::messages::note_sent_copy(conn, id, copy.size.map(i64::from), copy.internal_date_ms)
+}
+
 /// Insert fetched headers. Returns `(all, fresh)` thread ids: `all` for list
 /// refreshes, of the newly inserted messages, of those that moved to the
 /// folder of their server copy and of those whose server copy showed a file
@@ -5309,6 +5314,9 @@ async fn store_headers(
                 if let Some(existing) =
                     repo::messages::by_folder_uid(&tx, folder_id, fh.uid as i64)?
                 {
+                    if folder_role.as_deref() == Some(roles::SENT) {
+                        note_sent_copy(&tx, existing.id, fh)?;
+                    }
                     if let Some(plan) = fh.mime_plan.as_ref() {
                         moved_threads.extend(store_known_plan(
                             &tx,
@@ -5404,6 +5412,9 @@ async fn store_headers(
                             folder_id,
                             Some(fh.uid as i64),
                         )?;
+                        if in_sent {
+                            note_sent_copy(&tx, existing.id, fh)?;
+                        }
                         // Its copy on the server is in another folder.
                         if existing.folder_id != Some(folder_id) {
                             moved_threads.extend(existing.thread_id);
@@ -8122,6 +8133,59 @@ mod sent_identity_tests {
                 .unwrap();
             assert_eq!(count, if marker.is_empty() { 2 } else { 1 });
             assert_eq!(uid, if marker.is_empty() { None } else { Some(99) });
+        }
+    }
+
+    /// The size and date a draft had on the server aren't those of what was
+    /// sent. The UID can be known before the copy is read, as from APPENDUID.
+    #[tokio::test]
+    async fn sent_sync_notes_the_servers_size_and_date_of_the_copy() {
+        for uid in [None, Some(99)] {
+            for (path, noted) in [
+                ("/mail/1/1.outgoing.eml", (Some(100), Some(1000))),
+                ("/mail/1/1.eml", (Some(7), None)),
+            ] {
+                let (_temp, core, config, action) = local_outgoing().await;
+                let id = action.message_id.unwrap();
+                let seeded = core.db.write(move |c| {
+                    c.execute(
+                        "UPDATE messages SET size=7, internal_date=NULL, raw_path=?2, uid=?3 WHERE id=?1",
+                        rusqlite::params![id, path, uid],
+                    )?;
+                    repo::folders::get(c, 1)
+                });
+                let folder = seeded.await.unwrap().unwrap();
+                let header = FetchedHeader {
+                    uid: 99,
+                    flags: Default::default(),
+                    internal_date_ms: Some(1000),
+                    size: Some(100),
+                    header_bytes: b"Message-ID: <submission@test.dev>\r\nSubject: Status\r\n\r\n"
+                        .to_vec(),
+                    has_attachments: false,
+                    mime_plan: None,
+                };
+                let ctx = core.sync_ctx();
+                store_headers(
+                    &ctx,
+                    &config,
+                    &folder,
+                    vec![header],
+                    None,
+                    NewHeaders::Insert,
+                )
+                .await
+                .unwrap();
+                let row = core.db.read(move |c| {
+                    Ok(c.query_row(
+                        "SELECT uid, size, internal_date FROM messages WHERE id=?1",
+                        [id],
+                        |row| Ok((row.get::<_, i64>(0)?, (row.get(1)?, row.get(2)?))),
+                    )?)
+                });
+                let noted: (Option<i64>, Option<i64>) = noted;
+                assert_eq!(row.await.unwrap(), (99, noted), "{uid:?} {path}");
+            }
         }
     }
 
