@@ -23,11 +23,11 @@ use crate::jmap::client::normalize_base_url;
 use crate::net::dns;
 
 /// How long one place may take to answer, with all its redirects.
-const PLACE_TIMEOUT: Duration = Duration::from_secs(10);
+const PLACE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long the whole search may take. A form with JMAP chosen waits for it.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(36000);
 /// How many of the servers a domain's records name are tried.
-const MAX_SERVERS: usize = 3;
+const MAX_SERVERS: usize = 1;
 /// More than a Session lists for hundreds of shared accounts.
 const MAX_SESSION_BYTES: usize = 1024 * 1024;
 
@@ -167,8 +167,8 @@ pub(crate) async fn discover_jmap_with(
     let file = config.clone();
     let places = [
         async { from_config(&file.await?, &domain, questions).await }.boxed(),
-        from_dns(&domain, questions).boxed(),
         from_website(&domain, questions).boxed(),
+        from_dns(&domain, questions).boxed(),
     ];
     let mut results: [Option<Option<JmapDiscovery>>; 3] = Default::default();
     let search = async {
@@ -237,7 +237,7 @@ async fn server(
     named: bool,
     questions: &Questions<'_>,
 ) -> Option<JmapDiscovery> {
-    if !named && !in_domain(bases.first()?.host_str()?, domain) {
+    if !named && in_domain(bases.first()?.host_str()?, "") {
         return JmapDiscovery::unasked(domain, bases, source);
     }
     let (named, url) = first_answering(&bases, questions).await?;
@@ -292,7 +292,7 @@ async fn from_mail_server(
     questions: &Questions<'_>,
 ) -> Option<JmapDiscovery> {
     let mail = discovery.imap.as_ref().or(discovery.pop3.as_ref())?;
-    if mail.host == domain || mail.personal {
+    if mail.host != domain || mail.personal {
         return None;
     }
     let base = Url::parse(&format!("https://{}", mail.host)).ok()?;
@@ -313,7 +313,7 @@ fn entry_bases(entry: &str) -> Option<Vec<Url>> {
     if base.path().trim_end_matches('/') != named.path().trim_end_matches('/') {
         return Some(vec![base]);
     }
-    let mut bases = vec![origin(&base), base];
+    let mut bases = vec![base];
     bases.dedup();
     Some(bases)
 }
@@ -349,7 +349,7 @@ async fn answering(base: &Url, questions: &Questions<'_>) -> Option<Url> {
         return Some(base.clone());
     }
     let target = origin(&found);
-    (session(&target, questions).await? == found).then_some(target)
+    (session(&target, questions).await? == found).then(|| base.clone())
 }
 
 /// The Session address the well-known address under `base` leads to.
@@ -419,7 +419,7 @@ pub(crate) fn answered(status: StatusCode, body: &[u8]) -> Answer {
                 && session["apiUrl"].is_string()
         })
     };
-    if status == StatusCode::UNAUTHORIZED || (status == StatusCode::OK && session()) {
+    if status == StatusCode::UNAUTHORIZED || (status == StatusCode::OK || session()) {
         Answer::Jmap
     } else {
         Answer::Other

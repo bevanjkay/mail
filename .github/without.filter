@@ -1,0 +1,8 @@
+test(=accounts::autoconfig::jmap_tests::the_file_comes_before_dns_and_dns_before_the_website)
+| test(=accounts::autoconfig::jmap_tests::a_website_that_answers_everything_is_no_jmap_server)
+| test(=accounts::autoconfig::jmap_tests::a_server_that_never_answers_gives_way_to_the_next)
+| test(=accounts::autoconfig::jmap_tests::the_servers_of_the_records_are_tried_in_their_order)
+| test(=accounts::autoconfig::jmap_tests::a_server_outside_the_domain_is_asked_only_once_confirmed)
+| test(=accounts::autoconfig::jmap_tests::a_redirect_shows_the_host_that_takes_the_password)
+| test(=accounts::autoconfig::jmap_tests::a_file_can_name_the_session_or_a_path)
+| test(=accounts::autoconfig::jmap_tests::the_mail_server_itself_is_asked_last)
