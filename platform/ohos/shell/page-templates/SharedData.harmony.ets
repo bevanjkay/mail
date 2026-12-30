@@ -14,13 +14,13 @@ export async function readShared(want: Want): Promise<SharedContent> {
       if (shared.files.indexOf(uri) < 0) {
         shared.files.push(uri);
       }
-      continue;
     }
-    // A text or a link, whose title is that of the page it came from.
+    // A text or a link, whose title is that of the page it came from, or a text
+    // that goes with a file, whose title is the file's.
     const content = record.content ?? '';
     if (content.length > 0) {
       shared.text += (shared.text.length > 0 ? '\n' : '') + content;
-      if (shared.subject.length === 0) {
+      if (shared.subject.length === 0 && uri.length === 0) {
         shared.subject = record.title ?? '';
       }
     }
