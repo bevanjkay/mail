@@ -349,8 +349,9 @@ where
         let mut cursor = progress.cursor.clone().unwrap_or_default();
         // JMAP goes on past a number of results. Since the last answer, those
         // the agent got can have left the results, which moves the others up.
-        // It goes back by half of what one call can pass at most, so that each
-        // call comes further than the last one.
+        // It goes back by no more than half of what one call passes, also when
+        // the server gives few at a time, so that each call comes further than
+        // the last one.
         if asked_before == 0 && cursor.page_token.is_none() {
             let passes = SERVER_PAGES * SERVER_SEARCH_PAGES * (limit + 1);
             let back = progress.seen.len().min(passes / 2);
@@ -624,7 +625,8 @@ mod tests {
                 let waiting = waiting.cloned().collect();
                 let deadline = Instant::now() + TIME_LIMIT;
                 let gathered = gather(progress, waiting, limit, deadline, |cursor| {
-                    // As the search of a JMAP account goes on.
+                    // As the search of a JMAP account goes on, when the server
+                    // gives few at a time.
                     let (size, mut position) = (limit + 1, cursor.position as usize);
                     let (mut found, mut new, mut more) = (Vec::new(), 0, true);
                     for _ in 0..SERVER_SEARCH_PAGES {

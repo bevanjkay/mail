@@ -6538,6 +6538,10 @@ pub(crate) async fn body_actor(
     }
 }
 
+/// How many results a server search asks for at a time. Most can be kept here
+/// already, and passing them takes a request for each page.
+const SEARCH_PAGE: usize = 100;
+
 /// Searches the account's mail on its JMAP server for `tree` from `cursor`:
 /// the newest `limit` emails it finds that aren't kept here, which are
 /// fetched as their headers and kept, and the ones kept here already that it
@@ -6595,7 +6599,7 @@ async fn search_server(
         })
     };
     let c = body_session(ctx, config, session).await?;
-    // The server's results a page at a time, until a page of them isn't kept
+    // The server's results a page at a time, until `limit` of them aren't kept
     // here or they end.
     let mut position = cursor.position;
     let mut ids = Vec::new();
@@ -6609,7 +6613,7 @@ async fn search_server(
             .query_email()
             .account_id(&c.account_id)
             .position(at)
-            .limit(limit)
+            .limit(SEARCH_PAGE)
             .sort([jmap_client::email::query::Comparator::received_at().descending()]);
         if let Some(filter) = filter.clone() {
             query.filter(filter);
@@ -6617,24 +6621,34 @@ async fn search_server(
         let mut response: QueryResponse =
             c.send_single(request).await.map_err(client::map_error)?;
         // A server whose most is fewer gives that many and says so.
-        let page = response.limit().map_or(limit, |most| most.min(limit));
-        let batch = response.take_ids();
-        position += batch.len() as u64;
-        let ended = batch.is_empty() || batch.len() < page;
+        let page = response
+            .limit()
+            .map_or(SEARCH_PAGE, |most| most.min(SEARCH_PAGE));
+        let mut batch = response.take_ids();
+        let mut ended = batch.is_empty() || batch.len() < page;
         let wanted = batch.clone();
-        missing.extend(
-            ctx.db
-                .read(move |conn| {
-                    let mut missing = Vec::new();
-                    for id in wanted {
-                        if repo::messages::by_jmap_id(conn, account_id, &id)?.is_none() {
-                            missing.push(id);
-                        }
+        let new = ctx
+            .db
+            .read(move |conn| {
+                let mut new = Vec::new();
+                for (at, id) in wanted.into_iter().enumerate() {
+                    if repo::messages::by_jmap_id(conn, account_id, &id)?.is_none() {
+                        new.push((at, id));
                     }
-                    Ok(missing)
-                })
-                .await?,
-        );
+                }
+                Ok(new)
+            })
+            .await?;
+        // The next search goes on right behind the last one that this one takes.
+        let room = limit - missing.len();
+        if let Some((last, _)) = room.checked_sub(1).and_then(|last| new.get(last))
+            && last + 1 < batch.len()
+        {
+            batch.truncate(last + 1);
+            ended = false;
+        }
+        position += batch.len() as u64;
+        missing.extend(new.into_iter().take(room).map(|(_, id)| id));
         ids.extend(batch);
         if ended {
             more = false;
