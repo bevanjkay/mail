@@ -11,10 +11,10 @@ import { preferences, unifiedDataChannel, uniformDataStruct, uniformTypeDescript
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
-import { copyFileBounded } from './FileStaging';
+import { copyFileBounded, sweepCache } from './FileStaging';
 import { scanQr as scanWithKit } from './ScanQr';
 import { keepMailtoLink, MAILTO_LINKS } from '../common/MailtoLinks';
-import { QR_PHOTO, ScanTexts } from '../common/QrScan';
+import { ScanTexts } from '../common/QrScan';
 import { publishNotification, setBadge, withdrawNotifications } from '../common/NotificationPublisher';
 import { systemLanguages } from '../common/SystemLanguages';
 
@@ -112,7 +112,7 @@ interface DroppedFile {
 // The exports of the native XComponent module (`onLoad` hands them over).
 interface FlectarNativeModule {
   setSystemLanguages?: (languages: string) => void;
-  setBridge?: (bridge: FlectarBridge) => void;
+  setBridge?: (bridge: FlectarBridge, cacheDir: string) => void;
   submitBridgeResult?: (requestId: number, path: string, name: string, error: string) => boolean;
   pickerClosed?: (requestId: number) => void;
   imeCommit?: (text: string) => void;
@@ -133,6 +133,7 @@ interface FlectarNativeModule {
   dragHover?: (hovering: boolean) => void;
   filesDropped?: (filesJson: string) => void;
   dropFailed?: (message: string) => void;
+  handsOverFile?: (address: string, ownBundle: string) => boolean;
   findQrCode?: (requestId: number, pixels: ArrayBuffer, width: number, height: number) => void;
 }
 
@@ -279,7 +280,7 @@ struct Index {
           (error as BusinessError).message);
       }
     }
-    this.cleanStagedPictures();
+    sweepCache((this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir);
   }
 
   onColorModeChanged(): void {
@@ -804,6 +805,7 @@ struct Index {
       return;
     }
     this.nativeModule = nativeModule;
+    const cacheDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).cacheDir;
     // The app waits for these before it builds its window.
     nativeModule.setSystemLanguages?.(systemLanguages());
     nativeModule.setBridge({
@@ -864,7 +866,7 @@ struct Index {
       showMagnifier: (visible: boolean, x: number, y: number): void => {
         this.applyMagnifier(visible, x, y);
       },
-    });
+    }, cacheDir);
     this.applySystemColorScheme(this.colorMode);
     this.applyReduceMotion();
     this.observeWindow();
@@ -1001,9 +1003,13 @@ struct Index {
       event.setResult(DragResult.DRAG_FAILED);
       return;
     }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const opened: DroppedFile[] = [];
     try {
       for (const uri of uris) {
+        if (this.nativeModule?.handsOverFile?.(uri, context.applicationInfo.name) !== true) {
+          throw new Error('No such file or directory');
+        }
         const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
         opened.push({ file: file, name: this.pickerDisplayName(uri) });
       }
@@ -1270,25 +1276,6 @@ struct Index {
     this.nativeModule?.clipboardResult?.(requestId, status, text, html, imagePath);
     if (status === CLIPBOARD_REFUSED) {
       this.askForPasteboard();
-    }
-  }
-
-  // Remove staging files left by a paste that ended before the native side
-  // read it, such as when the app stopped between packing and the result, and
-  // photos of a QR code from a scan the app stopped in.
-  private async cleanStagedPictures(): Promise<void> {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const names = await fileIo.listFile(context.cacheDir, { recursion: false });
-      for (const name of names) {
-        if ((name.startsWith('clipboard-image-') && name.endsWith('.png')) ||
-          name.startsWith(QR_PHOTO)) {
-          await fileIo.unlink(`${context.cacheDir}/${name}`);
-        }
-      }
-    } catch (error) {
-      hilog.error(0x0000, LOG_TAG, 'staged picture cleanup failed: %{public}s',
-        (error as BusinessError).message);
     }
   }
 

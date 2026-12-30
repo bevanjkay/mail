@@ -23,6 +23,7 @@ use flectar_mail::flectar_mail_core::accounts::credentials::{CredentialStore, Sl
 use flectar_mail::flectar_mail_core::error::{CoreError, Result as CoreResult};
 use slint_ohos_backend::ffi::{self, napi_env, napi_value};
 
+mod addresses;
 mod bridge;
 mod device;
 mod documents;
@@ -349,6 +350,10 @@ unsafe fn register_module_functions(env: napi_env, exports: napi_value) {
             (
                 &b"dropFailed\0"[..],
                 bridge::drop_failed_napi as ffi::napi_callback,
+            ),
+            (
+                &b"handsOverFile\0"[..],
+                bridge::hands_over_file as ffi::napi_callback,
             ),
             #[cfg(not(feature = "scan-kit"))]
             (
