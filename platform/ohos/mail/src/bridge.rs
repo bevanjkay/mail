@@ -1337,8 +1337,6 @@ fn undefined(env: napi_env) -> napi_value {
     value
 }
 
-/// Wrap one property of the bridge object in a thread-safe function and store
-/// its handle in `slot`.
 /// Installs the closures a notification's button needs, where the page of a
 /// running window hasn't installed its own.
 #[cfg(background_engine)]
@@ -1361,6 +1359,8 @@ pub(super) unsafe fn install_for_button(env: napi_env, bridge: napi_value) {
     }
 }
 
+/// Wrap one property of the bridge object in a thread-safe function and store
+/// its handle in `slot`.
 unsafe fn install_property(
     env: napi_env,
     bridge: napi_value,
