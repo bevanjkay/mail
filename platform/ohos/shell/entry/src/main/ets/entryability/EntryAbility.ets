@@ -4,7 +4,9 @@ import { workScheduler } from '@kit.BackgroundTasksKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { keepMailtoLink } from '../common/MailtoLinks';
+import { keepSharedContent } from '../common/SharedContent';
 import { storedActionToken } from '../common/NotificationPublisher';
+import { readShared } from '../pages/SharedData';
 
 const TAG = 'FlectarOhos';
 
@@ -15,6 +17,7 @@ export default class EntryAbility extends UIAbility {
       hilog.error(0x0000, TAG, 'notification payload failed: %{public}s', error.message);
     });
     this.deliverOAuth(want);
+    this.deliverShared(want);
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -23,6 +26,7 @@ export default class EntryAbility extends UIAbility {
       hilog.error(0x0000, TAG, 'notification payload failed: %{public}s', error.message);
     });
     this.deliverOAuth(want);
+    this.deliverShared(want);
   }
 
   // The browser returns a Microsoft sign-in to the app's custom scheme. Keep
@@ -36,6 +40,25 @@ export default class EntryAbility extends UIAbility {
     }
     AppStorage.setOrCreate('flectarOAuthRedirect', uri);
     this.context.eventHub.emit('flectarOAuthRedirect', uri);
+  }
+
+  // Another app shared a text, a link or files. Keep it for a page that is
+  // still loading and tell one already listening.
+  private deliverShared(want: Want): void {
+    if (want.action !== 'ohos.want.action.sendData'
+      && want.action !== 'ohos.want.action.sendMultipleData') {
+      return;
+    }
+    readShared(want).then((shared): void => {
+      if (shared.text.length === 0 && shared.subject.length === 0 && shared.files.length === 0) {
+        hilog.warn(0x0000, TAG, 'an empty share');
+        return;
+      }
+      keepSharedContent(JSON.stringify(shared));
+      this.context.eventHub.emit('flectarSharedContent');
+    }).catch((error: BusinessError): void => {
+      hilog.error(0x0000, TAG, 'a share could not be read: %{public}d', error.code);
+    });
   }
 
   // A mailto: link from another app or the system browser reaches the

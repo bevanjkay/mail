@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 static OPEN_URL: AtomicUsize = AtomicUsize::new(0);
 static PICK_OPEN: AtomicUsize = AtomicUsize::new(0);
 static PICK_OPEN_MANY: AtomicUsize = AtomicUsize::new(0);
+static COPY_SHARED: AtomicUsize = AtomicUsize::new(0);
 static PICK_SAVE: AtomicUsize = AtomicUsize::new(0);
 static SCAN_QR: AtomicUsize = AtomicUsize::new(0);
 static SHOW_IME: AtomicUsize = AtomicUsize::new(0);
@@ -140,6 +141,13 @@ pub(super) unsafe extern "C" fn set_bridge(
             b"pickOpenMany\0",
             &PICK_OPEN_MANY,
             call_pick_open_many,
+        );
+        install_property(
+            env,
+            argv[0],
+            b"copyShared\0",
+            &COPY_SHARED,
+            call_copy_shared,
         );
         install_property(env, argv[0], b"pickSave\0", &PICK_SAVE, call_pick_save);
         install_property(env, argv[0], b"scanQr\0", &SCAN_QR, call_scan_qr);
@@ -338,16 +346,18 @@ pub(super) fn open_url(url: &str) -> Result<(), String> {
 /// Registers a picker request. Its entry holds presentation until the page
 /// reports the result or the request is dropped, whichever thread awaits it.
 fn register_picker() -> Result<(i64, oneshot::Receiver<PickerReply>), String> {
+    register(Some(PresentationHold::acquire()))
+}
+
+fn register(
+    hold: Option<PresentationHold>,
+) -> Result<(i64, oneshot::Receiver<PickerReply>), String> {
     let id = NEXT_REQUEST.fetch_add(1, Ordering::SeqCst);
     let (sender, receiver) = oneshot::channel();
-    let request = Pending {
-        sender,
-        hold: Some(PresentationHold::acquire()),
-    };
     pending()
         .lock()
         .map_err(|_| "the picker registry is poisoned".to_owned())?
-        .insert(id, request);
+        .insert(id, Pending { sender, hold });
     Ok((id, receiver))
 }
 
@@ -394,6 +404,25 @@ pub(super) async fn pick_open_many(limit: usize) -> Result<Vec<PickedFile>, Stri
     }
     staged_files(&json)
         .map_err(|error| format!("the file picker returned invalid metadata: {error}"))
+}
+
+/// Arguments of one `copyShared` call: the files' addresses as a JSON list.
+struct CopyRequest {
+    id: i64,
+    addresses: String,
+}
+
+/// Have the page copy the files another app shared, by their addresses. The
+/// result leaves out those that couldn't be read. No picker covers the app, so
+/// it goes on drawing meanwhile.
+pub(super) async fn copy_shared(addresses: &[String]) -> Result<Vec<PickedFile>, String> {
+    let addresses = serde_json::to_string(addresses).map_err(|error| error.to_string())?;
+    let (id, receiver) = register(None)?;
+    let guard = PendingGuard(id);
+    call_closure(&COPY_SHARED, "copyShared", CopyRequest { id, addresses })?;
+    let (json, _name) = await_result(receiver, SEVERAL_TIMEOUT).await?;
+    drop(guard);
+    staged_files(&json).map_err(|error| format!("the page returned invalid metadata: {error}"))
 }
 
 /// The files the page staged, serialized as `[{ "path": ..., "name": ... }]`,
@@ -804,6 +833,36 @@ pub(super) unsafe extern "C" fn files_dropped_napi(
             }
         }
         undefined(env)
+    }
+}
+
+/// `handsOverFile(address, ownBundle)` from the ArkTS page: whether the
+/// address names a file that another app hands over.
+pub(super) unsafe extern "C" fn hands_over_file(
+    env: napi_env,
+    info: ffi::napi_callback_info,
+) -> napi_value {
+    // SAFETY: live `env`/`info` from the NAPI runtime; `argv` holds the two
+    // expected strings.
+    unsafe {
+        let mut argc: usize = 2;
+        let mut argv: [napi_value; 2] = [core::ptr::null_mut(); 2];
+        let rc = ffi::napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            argv.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        let accepted = rc == ffi::NAPI_OK
+            && argc >= 2
+            && read_string(env, argv[0])
+                .zip(read_string(env, argv[1]))
+                .is_some_and(|(address, own)| {
+                    super::addresses::names_a_handed_over_file(&address, &own)
+                });
+        boolean(env, accepted)
     }
 }
 
@@ -1562,6 +1621,29 @@ unsafe extern "C" fn call_pick_open_many(
     }
 }
 
+/// JS-thread half of [`copy_shared`].
+unsafe extern "C" fn call_copy_shared(
+    env: napi_env,
+    js_callback: napi_value,
+    _context: *mut c_void,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is the `CopyRequest` boxed in `copy_shared`; this callback
+    // owns it.
+    let request = unsafe { Box::from_raw(data.cast::<CopyRequest>()) };
+    // SAFETY: NAPI calls are made on the JS thread with live handles, and the
+    // argument string outlives the call.
+    unsafe {
+        let (Some(id), Some(addresses)) = (
+            int_value(env, request.id),
+            string_value(env, request.addresses.as_bytes()),
+        ) else {
+            return;
+        };
+        call_with_args(env, js_callback, &[id, addresses], "copyShared");
+    }
+}
+
 /// JS-thread half of [`pick_save`].
 unsafe extern "C" fn call_pick_save(
     env: napi_env,
@@ -1812,6 +1894,62 @@ unsafe extern "C" fn call_zero_arg(
     unsafe { call_with_args(env, js_callback, &[], "notice") };
 }
 
+/// `sharedReceived(json)` from the ArkTS page: what another app shared to start
+/// a new message.
+pub(super) unsafe extern "C" fn shared_received(
+    env: napi_env,
+    info: ffi::napi_callback_info,
+) -> napi_value {
+    // SAFETY: live `env`/`info`; `argv` holds one JSON string.
+    unsafe {
+        let mut argc: usize = 1;
+        let mut argv: [napi_value; 1] = [core::ptr::null_mut()];
+        let rc = ffi::napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            argv.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        if rc == ffi::NAPI_OK
+            && argc >= 1
+            && let Some(json) = read_string(env, argv[0])
+        {
+            match shared_content(&json) {
+                Some(shared) => flectar_mail::open_shared(shared),
+                None => slint_ohos_backend::ohos_error!("mail: sharedReceived: invalid share"),
+            }
+        }
+        undefined(env)
+    }
+}
+
+/// The page's `{ "subject": ..., "text": ..., "files": [address, ...] }`.
+fn shared_content(json: &str) -> Option<flectar_mail::Shared> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let field = |name: &str| {
+        let text = value.get(name)?.as_str()?;
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let files = value
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|address| address.as_str().map(str::to_owned))
+        .collect();
+    Some(flectar_mail::Shared {
+        link: None,
+        extras: flectar_mail::flectar_mail_core::mailto::Extras {
+            subject: field("subject"),
+            text: field("text"),
+            ..Default::default()
+        },
+        files,
+    })
+}
+
 /// JS-thread half of [`withdraw_privacy_consent`].
 unsafe extern "C" fn call_withdraw_privacy(
     env: napi_env,
@@ -1955,6 +2093,23 @@ mod tests {
             Err(ScanError::NoCode)
         );
         assert!(!pending().lock().unwrap().contains_key(&id));
+    }
+
+    #[test]
+    fn a_share_keeps_its_text_as_it_is_and_every_address() {
+        let shared = shared_content(
+            r#"{"subject":"Report","text":"  one\n\ntwo\n","files":["file://docs/storage/a.pdf","elsewhere"]}"#,
+        )
+        .unwrap();
+        assert_eq!(shared.link, None);
+        assert_eq!(shared.extras.subject.as_deref(), Some("Report"));
+        assert_eq!(shared.extras.text.as_deref(), Some("  one\n\ntwo\n"));
+        // The page leaves out what it can't read, and the message counts it.
+        assert_eq!(shared.files, ["file://docs/storage/a.pdf", "elsewhere"]);
+
+        let empty = shared_content(r#"{"subject":"","text":"","files":[]}"#).unwrap();
+        assert_eq!(empty, flectar_mail::Shared::default());
+        assert!(shared_content("not json").is_none());
     }
 
     #[test]

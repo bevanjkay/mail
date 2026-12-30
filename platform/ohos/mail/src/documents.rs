@@ -14,7 +14,8 @@ use flectar_mail::documents::{DocumentDialog, DocumentFuture, DocumentProvider, 
 pub(super) struct OhosDocuments;
 
 impl OhosDocuments {
-    /// A file the page copied into the app cache, from the picker or a drop.
+    /// A file the page copied into the app cache, from the picker, a drop or
+    /// a share.
     pub(super) fn imported(file: super::bridge::PickedFile) -> ImportedDocument {
         // The page staged a copy in the app cache; deleting it once the core
         // is done mirrors the Android provider. The display name is metadata
@@ -46,6 +47,20 @@ impl DocumentProvider for OhosDocuments {
     ) -> DocumentFuture<Vec<ImportedDocument>> {
         Box::pin(async move {
             let files = super::bridge::pick_open_many(limit).await?;
+            Ok(files.into_iter().map(Self::imported).collect())
+        })
+    }
+
+    fn copy_shared(
+        &self,
+        files: Vec<String>,
+        limit: usize,
+    ) -> DocumentFuture<Vec<ImportedDocument>> {
+        Box::pin(async move {
+            if files.len() > limit {
+                return Err(format!("Choose at most {limit} files."));
+            }
+            let files = super::bridge::copy_shared(&files).await?;
             Ok(files.into_iter().map(Self::imported).collect())
         })
     }

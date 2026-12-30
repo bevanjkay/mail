@@ -14,6 +14,7 @@ import { util } from '@kit.ArkTS';
 import { copyFileBounded } from './FileStaging';
 import { scanQr as scanWithKit } from './ScanQr';
 import { keepMailtoLink, MAILTO_LINKS } from '../common/MailtoLinks';
+import { SHARED_CONTENTS } from '../common/SharedContent';
 import { QR_PHOTO, ScanTexts } from '../common/QrScan';
 import { publishNotification, setBadge, withdrawNotifications } from '../common/NotificationPublisher';
 import { systemLanguages } from '../common/SystemLanguages';
@@ -72,6 +73,7 @@ interface FlectarBridge {
   openUrl: (url: string) => void;
   pickOpen: (requestId: number) => void;
   pickOpenMany: (requestId: number, limit: number) => void;
+  copyShared: (requestId: number, addresses: string) => void;
   pickSave: (requestId: number, sourcePath: string, suggestedName: string) => void;
   scanQr: (requestId: number, title: string, photo: string, picture: string) => void;
   showIme: (password: boolean, reason: number) => void;
@@ -133,7 +135,9 @@ interface FlectarNativeModule {
   dragHover?: (hovering: boolean) => void;
   filesDropped?: (filesJson: string) => void;
   dropFailed?: (message: string) => void;
+  handsOverFile?: (address: string, ownBundle: string) => boolean;
   findQrCode?: (requestId: number, pixels: ArrayBuffer, width: number, height: number) => void;
+  sharedReceived?: (json: string) => void;
 }
 
 @Entry
@@ -211,6 +215,9 @@ struct Index {
       AppStorage.setOrCreate('flectarNotificationOpenOnly', only);
     }
   };
+  private sharedContentHandler: () => void = (): void => {
+    this.deliverPendingShared();
+  };
   private mailtoHandler: (uri: string) => void = (uri: string): void => {
     // A mailto: link from the system, already while the app was running.
     // Take the matching queued copy so a later page load doesn't replay it.
@@ -266,6 +273,7 @@ struct Index {
       context.eventHub.on('flectarMemoryLevel', this.memoryLevelHandler);
       context.eventHub.on('flectarNotificationPayload', this.notificationResponseHandler);
       context.eventHub.on('flectarMailtoLink', this.mailtoHandler);
+      context.eventHub.on('flectarSharedContent', this.sharedContentHandler);
       context.eventHub.on('flectarOAuthRedirect', this.oauthRedirectHandler);
     } catch (error) {
       hilog.error(0x0000, LOG_TAG, 'could not read the system color mode: %{public}s',
@@ -324,6 +332,7 @@ struct Index {
       context.eventHub.off('flectarMemoryLevel', this.memoryLevelHandler);
       context.eventHub.off('flectarNotificationPayload', this.notificationResponseHandler);
       context.eventHub.off('flectarMailtoLink', this.mailtoHandler);
+      context.eventHub.off('flectarSharedContent', this.sharedContentHandler);
       context.eventHub.off('flectarOAuthRedirect', this.oauthRedirectHandler);
     } catch (error) {
       hilog.error(0x0000, LOG_TAG, 'background listener cleanup failed: %{public}s',
@@ -816,6 +825,9 @@ struct Index {
       pickOpenMany: (requestId: number, limit: number): void => {
         this.pickOpenMany(requestId, limit);
       },
+      copyShared: (requestId: number, addresses: string): void => {
+        this.copyShared(requestId, addresses);
+      },
       pickSave: (requestId: number, sourcePath: string, suggestedName: string): void => {
         this.pickSave(requestId, sourcePath, suggestedName);
       },
@@ -871,6 +883,7 @@ struct Index {
     this.refreshNotificationAvailability();
     this.deliverPendingNotification();
     this.deliverPendingMailto();
+    this.deliverPendingShared();
     this.deliverPendingOAuthRedirect();
     this.nativeModule?.appSetActive?.(this.pageActive);
   }
@@ -890,6 +903,71 @@ struct Index {
       hilog.info(0x0000, LOG_TAG, 'pending mailto link handed to native');
       this.nativeModule.mailtoLink(uri);
     }
+  }
+
+  // What other apps shared, handed over in order once the native module is
+  // ready. The files stay where they are until the message asks for copies.
+  private deliverPendingShared(): void {
+    if (this.nativeModule?.sharedReceived === undefined) {
+      return;
+    }
+    const pending = AppStorage.get<string[]>(SHARED_CONTENTS) ?? [];
+    AppStorage.setOrCreate(SHARED_CONTENTS, []);
+    for (const json of pending) {
+      this.nativeModule.sharedReceived(json);
+    }
+  }
+
+  // Copy the shared files a message asks for into the app cache, as picked
+  // ones are. Those that can't be read are left out, and the native side says
+  // how many are missing.
+  private async copyShared(requestId: number, addresses: string): Promise<void> {
+    const staged: StagedFile[] = [];
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      let remaining = await this.checkRoom(context, 0, Number.MAX_SAFE_INTEGER);
+      for (const address of JSON.parse(addresses) as string[]) {
+        const file = await this.stageShared(context, address, remaining);
+        if (file !== undefined) {
+          staged.push(file);
+          remaining -= file.size;
+        }
+      }
+      if (!this.reportBridgeResult(requestId, JSON.stringify(staged), '', '')) {
+        this.discardStaged(staged);
+      }
+    } catch (error) {
+      this.discardStaged(staged);
+      this.reportBridgeResult(requestId, '', '',
+        (error as BusinessError).message ?? 'shared files could not be copied');
+    }
+  }
+
+  private async stageShared(
+    context: common.UIAbilityContext, address: string, maxBytes: number): Promise<StagedFile | undefined> {
+    if (this.nativeModule?.handsOverFile?.(address, context.applicationInfo.name) !== true) {
+      return undefined;
+    }
+    let source: fileIo.File;
+    try {
+      source = await fileIo.open(address, fileIo.OpenMode.READ_ONLY);
+    } catch (error) {
+      hilog.warn(0x0000, LOG_TAG, 'a shared file could not be opened: %{public}d',
+        (error as BusinessError).code);
+      return undefined;
+    }
+    try {
+      if ((await fileIo.stat(source.fd)).size <= maxBytes) {
+        return await this.stageCopyOf(context, source.fd, this.pickerDisplayName(address), maxBytes);
+      }
+    } catch (error) {
+      hilog.warn(0x0000, LOG_TAG, 'a shared file could not be copied: %{public}s',
+        (error as BusinessError).message ?? '');
+      return undefined;
+    } finally {
+      await fileIo.close(source);
+    }
+    throw new Error('There is not enough free space on this device.');
   }
 
   private setDragHover(hovering: boolean): void {
