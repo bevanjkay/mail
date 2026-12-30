@@ -21,7 +21,7 @@ use crate::sync::body_failures::{self, BodyFailure};
 use crate::sync::engine::{
     BodyFetch, FolderChecks, PauseEnd, PriorityFetchCmd, SERVER_SEARCH_PAGES, ServerHits, SyncCmd,
     SyncCtx, caught_up, check_interval, current_settings, note_limit, set_state, set_state_error,
-    wait_for_turn, wait_out_pause,
+    wait_for_turn, wait_out_pause, while_awaited,
 };
 use crate::sync::pacing;
 use crate::waiting::large_step;
@@ -6471,7 +6471,11 @@ pub(super) async fn mark_submission_accepted(
         })
 }
 
-async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<PriorityFetchCmd>) {
+pub(crate) async fn body_actor(
+    ctx: SyncCtx,
+    config: AccountConfig,
+    mut rx: mpsc::Receiver<PriorityFetchCmd>,
+) {
     let mut session = None;
     while let Some(command) = rx.recv().await {
         match command {
@@ -6518,23 +6522,31 @@ async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                 tree,
                 cursor,
                 limit,
-                complete,
+                mut complete,
+                ..
             } => {
                 let search = search_server(&ctx, &config, &mut session, &tree, &cursor, limit);
-                let result = large_step(search).await.map_err(|error| {
-                    session = None;
-                    error.to_string()
-                });
-                let _ = complete.send(result);
+                let search = while_awaited(&mut complete, large_step(search));
+                if let Some(result) = search.await {
+                    let _ = complete.send(result.map_err(|error| {
+                        session = None;
+                        error.to_string()
+                    }));
+                }
             }
         }
     }
 }
 
+/// How many results a server search asks for at a time. Most can be kept here
+/// already, and passing them takes a request for each page.
+const SEARCH_PAGE: usize = 100;
+
 /// Searches the account's mail on its JMAP server for `tree` from `cursor`:
 /// the newest `limit` emails it finds that aren't kept here, which are
 /// fetched as their headers and kept, and the ones kept here already that it
-/// passes. Their bodies come when opened.
+/// passes. Their bodies come when opened. The server leaves out the emails in
+/// the folders that `cursor` leaves out.
 async fn search_server(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -6543,7 +6555,8 @@ async fn search_server(
     cursor: &ServerSearchCursor,
     limit: usize,
 ) -> Result<ServerHits> {
-    use crate::search::server::{JmapSearch, jmap};
+    use crate::search::server::{JmapFilter, JmapSearch, jmap};
+    use jmap_client::email::query::Filter as Condition;
     let account_id = config.id;
     let (folders, archived) = ctx
         .db
@@ -6565,12 +6578,28 @@ async fn search_server(
             return Ok(ServerHits {
                 message_ids: Vec::new(),
                 next: None,
+                no_room: false,
             });
         }
         JmapSearch::Filter(filter) => filter,
     };
+    let hidden = folders
+        .iter()
+        .filter(|folder| cursor.left_out.contains(&folder.id))
+        .filter_map(|folder| folder.jmap_id.as_deref())
+        .map(Condition::in_mailbox)
+        .collect::<Vec<_>>();
+    let filter = if hidden.is_empty() {
+        filter
+    } else {
+        let away = JmapFilter::not(hidden);
+        Some(match filter {
+            Some(filter) => JmapFilter::and([filter, away]),
+            None => away,
+        })
+    };
     let c = body_session(ctx, config, session).await?;
-    // The server's results a page at a time, until a page of them isn't kept
+    // The server's results a page at a time, until `limit` of them aren't kept
     // here or they end.
     let mut position = cursor.position;
     let mut ids = Vec::new();
@@ -6584,7 +6613,7 @@ async fn search_server(
             .query_email()
             .account_id(&c.account_id)
             .position(at)
-            .limit(limit)
+            .limit(SEARCH_PAGE)
             .sort([jmap_client::email::query::Comparator::received_at().descending()]);
         if let Some(filter) = filter.clone() {
             query.filter(filter);
@@ -6592,24 +6621,34 @@ async fn search_server(
         let mut response: QueryResponse =
             c.send_single(request).await.map_err(client::map_error)?;
         // A server whose most is fewer gives that many and says so.
-        let page = response.limit().map_or(limit, |most| most.min(limit));
-        let batch = response.take_ids();
-        position += batch.len() as u64;
-        let ended = batch.is_empty() || batch.len() < page;
+        let page = response
+            .limit()
+            .map_or(SEARCH_PAGE, |most| most.min(SEARCH_PAGE));
+        let mut batch = response.take_ids();
+        let mut ended = batch.is_empty() || batch.len() < page;
         let wanted = batch.clone();
-        missing.extend(
-            ctx.db
-                .read(move |conn| {
-                    let mut missing = Vec::new();
-                    for id in wanted {
-                        if repo::messages::by_jmap_id(conn, account_id, &id)?.is_none() {
-                            missing.push(id);
-                        }
+        let new = ctx
+            .db
+            .read(move |conn| {
+                let mut new = Vec::new();
+                for (at, id) in wanted.into_iter().enumerate() {
+                    if repo::messages::by_jmap_id(conn, account_id, &id)?.is_none() {
+                        new.push((at, id));
                     }
-                    Ok(missing)
-                })
-                .await?,
-        );
+                }
+                Ok(new)
+            })
+            .await?;
+        // The next search goes on right behind the last one that this one takes.
+        let room = limit - missing.len();
+        if let Some((last, _)) = room.checked_sub(1).and_then(|last| new.get(last))
+            && last + 1 < batch.len()
+        {
+            batch.truncate(last + 1);
+            ended = false;
+        }
+        position += batch.len() as u64;
+        missing.extend(new.into_iter().take(room).map(|(_, id)| id));
         ids.extend(batch);
         if ended {
             more = false;
@@ -6647,6 +6686,7 @@ async fn search_server(
             position,
             ..ServerSearchCursor::default()
         }),
+        no_room: false,
     })
 }
 

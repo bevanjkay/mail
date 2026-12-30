@@ -214,6 +214,8 @@ struct MockJmap {
     /// Mail arrives between two pages of a mailbox, so the last Email of one
     /// is on the next again.
     pages_overlap: bool,
+    /// The most Email/query gives at a time, which its answer then says.
+    most_in_query: Option<usize>,
     /// Another device sends this Email right before each Email/import.
     sent_meanwhile: Option<&'static str>,
     /// Another app replaces `E1` with this Email and sends that, right before
@@ -369,6 +371,7 @@ impl Default for MockJmap {
             late_arrived: AtomicBool::new(false),
             never_rests: false,
             pages_overlap: false,
+            most_in_query: None,
             sent_meanwhile: None,
             replaced_meanwhile: None,
             refuse_imports: false,
@@ -885,6 +888,8 @@ impl MockJmap {
                 let limit = args["limit"]
                     .as_u64()
                     .map_or(usize::MAX, |limit| limit as usize);
+                let lowered = self.most_in_query.filter(|most| *most < limit);
+                let limit = lowered.unwrap_or(limit);
                 let position = args["position"].as_u64().unwrap_or(0) as usize;
                 let position = position.saturating_sub(self.pages_overlap.into());
                 let places = self.places.lock().unwrap();
@@ -916,11 +921,15 @@ impl MockJmap {
                     .skip(position)
                     .take(limit)
                     .collect::<Vec<_>>();
-                json!({
+                let mut answer = json!({
                     "accountId": "mail-account", "queryState": "query-0",
                     "canCalculateChanges": false, "position": position,
                     "total": matching.len(), "ids": ids
-                })
+                });
+                if let Some(most) = lowered {
+                    answer["limit"] = json!(most);
+                }
+                answer
             }
             "Email/set" if self.read_only => return Err(json!({"type": "accountReadOnly"})),
             "Email/set" => {
@@ -5484,6 +5493,79 @@ async fn issue_1701_a_slow_file_ahead_of_time_makes_way() {
     mock.task.abort();
 }
 
+/// The server takes its time for a search.
+fn slow_searches(method: &str, _: &Value) -> Option<Duration> {
+    (method == "Email/query").then_some(Duration::from_secs(60))
+}
+
+/// What the user opens doesn't wait for a search of an agent.
+#[tokio::test]
+async fn a_message_opens_while_an_agent_searches_a_jmap_server() {
+    let (_dir, ctx, config) = fixture().await;
+    let mock = MockJmap {
+        delay: Some(slow_searches),
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    persist_session(&ctx, config.id, &mock.connected)
+        .await
+        .unwrap();
+    credentials::store_async(
+        ctx.credentials.clone(),
+        config.id,
+        Slot::Password,
+        "example-password".into(),
+    )
+    .await
+    .unwrap();
+    let message_id = ctx
+        .db
+        .write(|conn| {
+            let (_, message) =
+                crate::db::testutil::seed_message(conn, "sender@mail.example", "Plans", false);
+            repo::messages::set_jmap_remote(conn, message, "E1", Some("blob-E1"))?;
+            conn.execute(
+                "UPDATE messages SET body_state = 'none' WHERE id = ?1",
+                [message],
+            )?;
+            Ok(message)
+        })
+        .await
+        .unwrap();
+    // With the address of the server.
+    let config = ctx
+        .db
+        .read(|conn| Ok(repo::accounts::get_config(conn, 1)?.unwrap()))
+        .await
+        .unwrap();
+    let (reader_ctx, reader_config) = (ctx.clone(), config.clone());
+    let handle =
+        crate::sync::engine::AccountHandle::for_test_readers(ctx.clone(), config, move |rx| {
+            body_actor(reader_ctx.clone(), reader_config.clone(), rx)
+        });
+
+    let tree = crate::search::parse("plans").tree.unwrap();
+    let search = handle.search_server_for_agent(tree, ServerSearchCursor::default(), 5);
+    let open = async {
+        while mock.calls("Email/query").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(handle.send(SyncCmd::FetchBody { message_id }));
+        while message_with(&ctx, "E1").await.body_state != "cached" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        found = search => panic!("the search came first: {found:?}"),
+        opened = tokio::time::timeout(Duration::from_secs(10), open) => {
+            opened.expect("the message waited for the search");
+        }
+    }
+    handle.abort();
+    mock.task.abort();
+}
+
 /// A message sent leaves Drafts for Sent and is no longer a draft, on the
 /// server and here after the next sync, where the server takes a keyword
 /// off only with null (RFC 8620 section 5.3), as Cyrus does (#876).
@@ -6189,7 +6271,7 @@ async fn a_server_search_keeps_what_it_finds_and_goes_on_where_it_stopped() {
     );
     assert_eq!(
         (query["position"].clone(), query["limit"].clone()),
-        (json!(0), json!(2))
+        (json!(0), json!(100))
     );
 
     let second = search_server(&ctx, &config, &mut session, &tree, &next, 2)
@@ -6226,8 +6308,8 @@ async fn a_server_search_keeps_what_it_finds_and_goes_on_where_it_stopped() {
         .unwrap();
     assert_eq!(read, 0);
 
-    // Searched again, the first page has nothing new, so the search goes on
-    // to the end of the results and brings what it passed.
+    // Searched again, nothing is new, so the search goes on to the end of the
+    // results and brings what it passed.
     let again = search_server(&ctx, &config, &mut session, &tree, &Default::default(), 2)
         .await
         .unwrap();
@@ -6245,7 +6327,167 @@ async fn a_server_search_keeps_what_it_finds_and_goes_on_where_it_stopped() {
         .filter(|(method, _)| method == "Email/query")
         .map(|(_, query)| query["position"].clone())
         .collect::<Vec<_>>();
-    assert_eq!(positions, [json!(0), json!(2), json!(0), json!(2)]);
+    assert_eq!(positions, [json!(0), json!(2), json!(0)]);
+}
+
+/// A search passes the matches that are here already in few requests, and goes
+/// on right behind the last one it takes. Those behind that wait for the next.
+#[tokio::test]
+async fn a_server_search_passes_the_matches_kept_here_in_few_requests() {
+    let now = chrono::Utc::now();
+    let match_at = |index: i64| {
+        let id = format!("m{index}");
+        received(email(&id, &id), now - chrono::Duration::minutes(index))
+    };
+    let serve = async |matches: std::ops::Range<i64>, most_in_query| {
+        MockJmap {
+            emails: matches.map(match_at).collect(),
+            max_objects_in_get: 500,
+            most_in_query,
+            ..MockJmap::default()
+        }
+        .start()
+        .await
+    };
+    let tree = crate::search::parse("invoice").tree.unwrap();
+    // How many the server has, the limit, the most it gives at a time, where it
+    // was asked, how many the search brings and where the next one goes on.
+    for (on_server, limit, most, asked, brings, next) in [
+        (151, 10, None, vec![0, 100], 151, None),
+        (171, 1, None, vec![0, 100], 151, Some(151)),
+        (171, 2, None, vec![0, 100], 152, Some(152)),
+        (171, 20, None, vec![0, 100], 170, Some(170)),
+        // It gives fewer than it was asked for, which isn't the end.
+        (171, 1, Some(40), vec![0, 40, 80, 120], 151, Some(151)),
+        (151, 10, Some(40), vec![0, 40, 80, 120], 151, None),
+        // The last one taken ends a page.
+        (200, 50, None, vec![0, 100], 200, Some(200)),
+    ] {
+        let case = format!("{on_server} on the server, limit {limit}, {most:?} at a time");
+        let (_dir, ctx, config) = fixture().await;
+        // 150 of them are here already.
+        let before = serve(0..150, None).await;
+        let mut session = Some(before.connected);
+        for from in [0, 100] {
+            let from = ServerSearchCursor {
+                position: from,
+                ..ServerSearchCursor::default()
+            };
+            search_server(&ctx, &config, &mut session, &tree, &from, 100)
+                .await
+                .unwrap();
+        }
+        before.task.abort();
+
+        let mock = serve(0..on_server, most).await;
+        let mut session = Some(mock.connected);
+        let start = ServerSearchCursor::default();
+        let hits = search_server(&ctx, &config, &mut session, &tree, &start, limit)
+            .await
+            .unwrap();
+        let calls = |method: &str| {
+            let calls = mock.calls.lock().unwrap();
+            let calls = calls.iter().filter(|(name, _)| name == method);
+            calls.map(|(_, call)| call.clone()).collect::<Vec<_>>()
+        };
+        let queries = calls("Email/query");
+        let positions = queries.iter().map(|query| query["position"].clone());
+        assert_eq!(positions.collect::<Vec<_>>(), asked, "{case}");
+        assert_eq!(hits.next.map(|next| next.position), next, "{case}");
+        // Newest first, as the server gave them, and none is left out.
+        let found = hits.message_ids;
+        let kept = ctx.db.read(move |conn| {
+            let mut stmt = conn.prepare("SELECT jmap_id FROM messages WHERE id = ?1")?;
+            let kept = found
+                .iter()
+                .map(|id| stmt.query_row([id], |row| row.get(0)));
+            Ok(kept.collect::<rusqlite::Result<Vec<String>>>()?)
+        });
+        let expected = (0..brings).map(|index| format!("m{index}"));
+        assert_eq!(kept.await.unwrap(), expected.collect::<Vec<_>>(), "{case}");
+        // Only what isn't here was fetched.
+        let fetched = calls("Email/get");
+        let fetched = fetched
+            .iter()
+            .map(|get| get["ids"].as_array().unwrap().len());
+        assert_eq!(fetched.sum::<usize>() as i64, brings - 150, "{case}");
+        mock.task.abort();
+    }
+}
+
+/// The server leaves out the folders that a search leaves out, so none of
+/// their mail is kept here, and a page of only such mail doesn't show.
+#[tokio::test]
+async fn a_server_search_keeps_no_mail_of_a_folder_it_leaves_out() {
+    let (_dir, ctx, config) = fixture().await;
+    ctx.db
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO folders (id, account_id, path, jmap_id) VALUES
+                   (7, 1, 'Private', 'private-remote');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let filed = |id: &str, mailboxes: Value| {
+        let mut email = email(id, id);
+        email["mailboxIds"] = mailboxes;
+        email
+    };
+    let mock = MockJmap {
+        emails: vec![
+            filed("p1", json!({"private-remote": true})),
+            filed("p2", json!({"private-remote": true, "inbox-remote": true})),
+            filed("e1", json!({"inbox-remote": true})),
+        ],
+        max_objects_in_get: 10,
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    let mut session = Some(mock.connected);
+    let asked = || {
+        let calls = mock.calls.lock().unwrap();
+        let mut queries = calls.iter().rev();
+        let query = queries.find(|(method, _)| method == "Email/query");
+        query.unwrap().1["filter"].clone()
+    };
+    let kept = async || {
+        let kept = ctx.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT jmap_id FROM messages ORDER BY jmap_id")?;
+            let kept = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(kept.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        kept.await.unwrap()
+    };
+    let cursor = ServerSearchCursor {
+        left_out: vec![7],
+        ..ServerSearchCursor::default()
+    };
+    let away = json!({"operator": "NOT", "conditions": [{"inMailbox": "private-remote"}]});
+
+    // One page has room for the two emails that are left out, and no more.
+    let tree = crate::search::parse("in:anywhere invoice").tree.unwrap();
+    let found = search_server(&ctx, &config, &mut session, &tree, &cursor, 2)
+        .await
+        .unwrap();
+    assert_eq!(found.message_ids.len(), 1);
+    assert!(found.next.is_none());
+    assert_eq!(kept().await, ["e1"]);
+    assert_eq!(
+        asked(),
+        json!({"operator": "AND", "conditions": [{"text": "invoice"}, away]})
+    );
+
+    // A search of the user leaves out nothing.
+    let user = ServerSearchCursor::default();
+    search_server(&ctx, &config, &mut session, &tree, &user, 5)
+        .await
+        .unwrap();
+    assert_eq!(kept().await, ["e1", "p1", "p2"]);
+    assert_eq!(asked(), json!({"text": "invoice"}));
+    mock.task.abort();
 }
 
 /// `email` with a plain body, and an HTML one when given, as a body download
