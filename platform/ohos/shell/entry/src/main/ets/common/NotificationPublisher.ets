@@ -122,9 +122,7 @@ export async function publishNotification(
         wantAgent.getWantAgent({
           wants: [{
             bundleName,
-            // Buttons run headless through the action ability; a tap still
-            // opens EntryAbility.
-            abilityName: 'NotificationActionAbility',
+            abilityName,
             parameters: {
               flectar_payload: action.payload,
               flectar_action_token: token,

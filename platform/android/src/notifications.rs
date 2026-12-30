@@ -545,7 +545,7 @@ pub extern "system" fn Java_com_flectar_mail_NotificationActionReceiver_nativeRe
     let Ok(request) = env.get_string(&request).map(String::from) else {
         return;
     };
-    flectar_mail::respond_in_background(|| background_services(&mut env, &context), &request, ());
+    flectar_mail::respond_in_background(|| background_services(&mut env, &context), &request);
 }
 
 /// The alarm for the next reminder went off, or what cancels or moves it

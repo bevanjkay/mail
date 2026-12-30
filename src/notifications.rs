@@ -558,15 +558,10 @@ const ACT_LIMIT: Duration = Duration::from_secs(25);
 /// Report a click or button on a notification, as [`respond`], where the
 /// system may suspend the app soon after it hears the response was handled.
 /// `done` says so once a click went to the window, or once a button's action
-/// is saved, and with `false` when it couldn't be; the app then stays awake
-/// for it to reach the server ([`ACT_LIMIT`]). `kept` drops once it has, or
-/// won't in this run.
+/// is saved; the app then stays awake for it to reach the server
+/// ([`ACT_LIMIT`]).
 #[cfg(background_checks)]
-pub fn respond_then(
-    response: Response,
-    done: impl FnOnce(bool) + Send + 'static,
-    kept: impl Send + 'static,
-) {
+pub fn respond_then(response: Response, done: impl FnOnce() + Send + 'static) {
     if let Some(event) = response.route.event
         && response.act.answers_reminder()
     {
@@ -583,7 +578,7 @@ pub fn respond_then(
                 // its notification handed ahead, before the system ends the
                 // app.
                 let _ = tokio::time::timeout(reminders::LOOK_LIMIT, reminders::look_now()).await;
-                done(true);
+                done();
                 #[cfg(not(background_engine))]
                 {
                     let sent = tokio::time::timeout(ACT_LIMIT, async {
@@ -598,7 +593,6 @@ pub fn respond_then(
                     }
                     drop(awake);
                 }
-                drop(kept);
             });
         });
         return;
@@ -606,7 +600,7 @@ pub fn respond_then(
     match (response.act, response.route.message_id) {
         (Act::Open, _) | (_, None) => {
             respond(response);
-            done(true);
+            done();
         }
         (act, Some(message_id)) => {
             let awake = crate::platform::stay_awake();
@@ -615,8 +609,8 @@ pub fn respond_then(
                 let core = Arc::clone(core);
                 runtime.spawn(async move {
                     let queued = act_on(&core, act, account_id, message_id).await;
-                    done(queued.is_some());
-                    if let Some(action_ids) = queued.filter(|queued| !queued.is_empty()) {
+                    done();
+                    if let Some(action_ids) = queued {
                         // A launch for the button starts the accounts that
                         // carry it out; there may be no window to start them.
                         let sent = tokio::time::timeout(ACT_LIMIT, async {
@@ -628,22 +622,21 @@ pub fn respond_then(
                             tracing::info!("notifications: the action goes out on the next run");
                         }
                     }
-                    drop((awake, kept));
+                    drop(awake);
                 });
             });
         }
     }
 }
 
-/// Carry out a button's action on the message; the actions it queued, none
-/// where there is nothing to do, or `None` when it couldn't be saved. A
+/// Carry out a button's action on the message; the actions it queued. A
 /// notification names its message by the number of its row, which is another
 /// message's once that row is gone: the button does nothing unless the
 /// notification its account showed is still about the message of that
 /// number.
 async fn act_on(core: &Core, act: Act, account_id: i64, message_id: i64) -> Option<Vec<i64>> {
     let kind = match act {
-        Act::Open | Act::Join | Act::Snooze | Act::Dismiss => return Some(Vec::new()),
+        Act::Open | Act::Join | Act::Snooze | Act::Dismiss => return None,
         Act::MarkRead => ActionKind::MarkRead,
         Act::Archive => ActionKind::Archive,
         Act::Delete => ActionKind::Trash,
@@ -655,7 +648,7 @@ async fn act_on(core: &Core, act: Act, account_id: i64, message_id: i64) -> Opti
         Ok(true) => {}
         Ok(false) => {
             tracing::info!("notifications: the message of this notification is gone");
-            return Some(Vec::new());
+            return None;
         }
         Err(error) => {
             tracing::warn!(%error, "notifications: the action failed");
@@ -2125,21 +2118,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(act_on(&core, Act::MarkRead, 1, 2).await, Some(Vec::new()));
-        assert_eq!(act_on(&core, Act::Delete, 1, 2).await, Some(Vec::new()));
+        assert!(act_on(&core, Act::MarkRead, 1, 2).await.is_none());
+        assert!(act_on(&core, Act::Delete, 1, 2).await.is_none());
         // Nor does a notification another account showed under the number.
-        assert_eq!(act_on(&core, Act::MarkRead, 2, 1).await, Some(Vec::new()));
+        assert!(act_on(&core, Act::MarkRead, 2, 1).await.is_none());
         assert!(act_on(&core, Act::MarkRead, 1, 1).await.is_some());
         let db = flectar_mail_core::db::Db::open(&store).unwrap();
         assert_eq!(unread(db).await, "2");
-
-        // What can't be saved is told apart from what needs nothing done.
-        flectar_mail_core::db::Db::open(&store)
-            .unwrap()
-            .write(|conn| Ok(conn.execute_batch("ALTER TABLE notification_outbox RENAME TO gone")?))
-            .await
-            .unwrap();
-        assert!(act_on(&core, Act::MarkRead, 1, 1).await.is_none());
     }
 
     /// Reminders keep the checks in the background going, for the events

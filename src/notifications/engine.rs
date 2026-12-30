@@ -274,22 +274,20 @@ pub fn stop_check(job: i32) {
 }
 
 /// Carry out a button on a notification, as its receiver asks: returns once
-/// the action is saved, or after [`SAVE_LIMIT`], with whether it was. The
-/// store stays open while the action goes to the server, and `kept` drops
-/// once that ends.
+/// the action is saved, or after [`SAVE_LIMIT`]. The store stays open while
+/// the action goes to the server.
 pub fn respond_in_background(
     services: impl FnOnce() -> Result<EngineServices, String>,
     request: &str,
-    kept: impl Send + 'static,
-) -> bool {
+) {
     let Some((route, act)) = parse_payload(request) else {
-        return true;
+        return;
     };
     let hold = match open(services) {
         Ok(hold) => hold,
         Err(error) => {
             tracing::warn!(%error, "notifications: no mail store for the button");
-            return false;
+            return;
         }
     };
     let (sender, saved) = mpsc::channel();
@@ -299,33 +297,11 @@ pub fn respond_in_background(
             act,
             activation_token: None,
         },
-        move |saved| {
-            let _ = sender.send(saved);
-        },
-        kept,
-    );
-    // A store that couldn't open drops its sender.
-    let saved = saved.recv_timeout(SAVE_LIMIT).unwrap_or(false);
-    drop(hold);
-    saved
-}
-
-/// Bring the notifications and the count on the app icon up to date with a
-/// store opened for errands before it closes, as they otherwise follow a
-/// change only a moment later. Returns after [`SAVE_LIMIT`] at the latest.
-pub fn settle_notifications() {
-    let hold = hold();
-    if hold.0.is_none() {
-        return;
-    }
-    let (sender, settled) = mpsc::channel();
-    super::with_core(move |runtime, _| {
-        runtime.spawn(async move {
-            super::flush().await;
+        move || {
             let _ = sender.send(());
-        });
-    });
-    let _ = settled.recv_timeout(SAVE_LIMIT);
+        },
+    );
+    let _ = saved.recv_timeout(SAVE_LIMIT);
     drop(hold);
 }
 
