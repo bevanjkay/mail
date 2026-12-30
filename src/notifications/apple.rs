@@ -764,7 +764,7 @@ define_class!(
             #[cfg(background_checks)]
             {
                 let completion = Completion(completion_handler.copy());
-                super::respond_then(response, move || completion.call());
+                super::respond_then(response, move |_| completion.call(), ());
             }
             #[cfg(not(background_checks))]
             {

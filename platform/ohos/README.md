@@ -292,10 +292,15 @@ hand packing necessary — they are handled (and asserted) in the script, do not
   `module_init` runs once for the XComponent and once for the ability's import,
   fills in the functions each time and starts the window's thread only for the
   XComponent. With the app open the button goes to the window. Otherwise it
-  takes the window's lock and the store's, which stops a running check, saves
-  the action, closes the store and gives both back. When the store isn't free
-  within ten seconds, the app opens for the button. Tapping the notification
-  itself still opens `EntryAbility`.
+  takes the window's lock and the store's, which stops a running check, and
+  saves the action. When the store isn't free within ten seconds or the action
+  can't be saved, the app opens for the button. Once it is saved, the ability
+  asks for time in the background (`requestSuspendDelay`), leaves the screen
+  and ends when the server has the change, after 25 seconds at the latest, or
+  when the system calls the time in. The store closes before that and both
+  locks go back. Without that time, as after ten minutes of it in a day, the
+  change waits for the next check or start. Tapping the notification itself
+  still opens `EntryAbility`.
 - **System pickers**: the document picker opens in a window over the
   XComponent without hiding it, and frames presented into the covered surface
   leave the window unresponsive once the picker closes. Each pending picker
