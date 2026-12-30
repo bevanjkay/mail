@@ -1,0 +1,3 @@
+{"@type":"create","object":"Domain","value":{"d":{"name":"contacts.test"}}}
+{"@type":"create","object":"Account","value":{"alice":{"@type":"User","name":"alice","domainId":"#d","credentials":{"0":{"@type":"Password","secret":"alice-test-secret"}}},"bob":{"@type":"User","name":"bob","domainId":"#d","credentials":{"0":{"@type":"Password","secret":"bob-test-secret"}}}}}
+{"@type":"create","object":"NetworkListener","value":{"http":{"name":"http","bind":{"127.0.0.1:8080":true},"protocol":"http"}}}
