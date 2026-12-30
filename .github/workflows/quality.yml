@@ -311,6 +311,10 @@ jobs:
           [ $code = 0 ] || failed=1
           cd ../..
           cargo clippy --locked -p flectar-mail-core --lib --profile test -- -D warnings || failed=1
+          echo "#### with the descriptions"
+          git apply .github/live/2043.patch || failed=1
+          cargo nextest run -p flectar-mail-core --lib --locked --no-fail-fast jscalendar jmap calendar event_edit || failed=1
+          cargo clippy --locked -p flectar-mail-core --lib --profile test -- -D warnings || failed=1
           exit $failed
       - name: Test the vendored Blitz patches
         if: false
