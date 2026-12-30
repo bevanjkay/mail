@@ -3140,9 +3140,10 @@ mod tests {
 
         // Nor does a message whose sender was blocked meanwhile get them, or
         // a later one that was given the id of a deleted one.
-        let cases: [(fn(&mut MailMessage), bool); 3] = [
+        let cases: [(fn(&mut MailMessage), bool); 4] = [
             (same, true),
             (|message| message.sender_blocked = true, false),
+            (|message| message.in_spam = true, false),
             (|message| message.date_ms = 1, false),
         ];
         for (index, (change, shown)) in cases.into_iter().enumerate() {

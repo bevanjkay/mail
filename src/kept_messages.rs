@@ -96,10 +96,13 @@ impl LoadedImages {
         hasher.finish()
     }
 
-    /// Whether they are those of `message`, whose sender wasn't blocked
-    /// meanwhile.
+    /// Whether they are those of `message`, which is neither in Spam nor
+    /// from a blocked sender.
     fn shows(self, message: &MailMessage) -> bool {
-        self.message == message.id && self.sent == Self::sent(message) && !message.sender_blocked
+        self.message == message.id
+            && self.sent == Self::sent(message)
+            && !message.sender_blocked
+            && !message.in_spam
     }
 }
 
