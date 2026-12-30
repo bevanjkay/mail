@@ -1,0 +1,135 @@
+diff --git a/crates/flectar-mail-core/src/agent_server_search.rs b/crates/flectar-mail-core/src/agent_server_search.rs
+index 092b4f6363..ad27cafe1b 100644
+--- a/crates/flectar-mail-core/src/agent_server_search.rs
++++ b/crates/flectar-mail-core/src/agent_server_search.rs
+@@ -354,7 +354,8 @@ where
+         // the last one.
+         if asked_before == 0 && cursor.page_token.is_none() {
+             let passes = SERVER_PAGES * SERVER_SEARCH_PAGES * (limit + 1);
+-            let back = progress.seen.len().min(passes / 2);
++            let back = progress.seen.len();
++            let _ = passes;
+             cursor.position = cursor.position.saturating_sub(back as u64);
+         }
+         let Ok(asked) = tokio::time::timeout_at(deadline, ask(cursor)).await else {
+diff --git a/crates/flectar-mail-core/src/jmap/sync.rs b/crates/flectar-mail-core/src/jmap/sync.rs
+index 92adb6bd74..0017800a55 100644
+--- a/crates/flectar-mail-core/src/jmap/sync.rs
++++ b/crates/flectar-mail-core/src/jmap/sync.rs
+@@ -6538,10 +6538,6 @@ pub(crate) async fn body_actor(
+     }
+ }
+ 
+-/// How many results a server search asks for at a time. Most can be kept here
+-/// already, and passing them takes a request for each page.
+-const SEARCH_PAGE: usize = 100;
+-
+ /// Searches the account's mail on its JMAP server for `tree` from `cursor`:
+ /// the newest `limit` emails it finds that aren't kept here, which are
+ /// fetched as their headers and kept, and the ones kept here already that it
+@@ -6599,7 +6595,7 @@ async fn search_server(
+         })
+     };
+     let c = body_session(ctx, config, session).await?;
+-    // The server's results a page at a time, until `limit` of them aren't kept
++    // The server's results a page at a time, until a page of them isn't kept
+     // here or they end.
+     let mut position = cursor.position;
+     let mut ids = Vec::new();
+@@ -6613,7 +6609,7 @@ async fn search_server(
+             .query_email()
+             .account_id(&c.account_id)
+             .position(at)
+-            .limit(SEARCH_PAGE)
++            .limit(limit)
+             .sort([jmap_client::email::query::Comparator::received_at().descending()]);
+         if let Some(filter) = filter.clone() {
+             query.filter(filter);
+@@ -6621,34 +6617,24 @@ async fn search_server(
+         let mut response: QueryResponse =
+             c.send_single(request).await.map_err(client::map_error)?;
+         // A server whose most is fewer gives that many and says so.
+-        let page = response
+-            .limit()
+-            .map_or(SEARCH_PAGE, |most| most.min(SEARCH_PAGE));
+-        let mut batch = response.take_ids();
+-        let mut ended = batch.is_empty() || batch.len() < page;
++        let page = response.limit().map_or(limit, |most| most.min(limit));
++        let batch = response.take_ids();
++        position += batch.len() as u64;
++        let ended = batch.is_empty() || batch.len() < page;
+         let wanted = batch.clone();
+-        let new = ctx
+-            .db
+-            .read(move |conn| {
+-                let mut new = Vec::new();
+-                for (at, id) in wanted.into_iter().enumerate() {
+-                    if repo::messages::by_jmap_id(conn, account_id, &id)?.is_none() {
+-                        new.push((at, id));
++        missing.extend(
++            ctx.db
++                .read(move |conn| {
++                    let mut missing = Vec::new();
++                    for id in wanted {
++                        if repo::messages::by_jmap_id(conn, account_id, &id)?.is_none() {
++                            missing.push(id);
++                        }
+                     }
+-                }
+-                Ok(new)
+-            })
+-            .await?;
+-        // The next search goes on right behind the last one that this one takes.
+-        let room = limit - missing.len();
+-        if let Some((last, _)) = room.checked_sub(1).and_then(|last| new.get(last))
+-            && last + 1 < batch.len()
+-        {
+-            batch.truncate(last + 1);
+-            ended = false;
+-        }
+-        position += batch.len() as u64;
+-        missing.extend(new.into_iter().take(room).map(|(_, id)| id));
++                    Ok(missing)
++                })
++                .await?,
++        );
+         ids.extend(batch);
+         if ended {
+             more = false;
+diff --git a/crates/flectar-mail-core/src/mail_import/scan.rs b/crates/flectar-mail-core/src/mail_import/scan.rs
+index 736b60eba0..b57576bb68 100644
+--- a/crates/flectar-mail-core/src/mail_import/scan.rs
++++ b/crates/flectar-mail-core/src/mail_import/scan.rs
+@@ -433,9 +433,6 @@ fn take_deliveries(tree: &mut Tree, nodes: &mut Vec<&Node>, parent: &mut Found)
+             return false;
+         }
+         let named = delivery_name(&child.name);
+-        if *size == 0 {
+-            return !named;
+-        }
+         if !named && tree.head(location).is_ok_and(|head| is_mbox(&head)) {
+             return true;
+         }
+@@ -449,9 +446,6 @@ fn take_deliveries(tree: &mut Tree, nodes: &mut Vec<&Node>, parent: &mut Found)
+ /// other stores use a timestamp, a unique part and the host, or add flags.
+ /// A file ending in .eml or .msg is one message, as everywhere else.
+ fn delivery_name(name: &str) -> bool {
+-    if has_extension(name, "eml") || has_extension(name, "msg") {
+-        return true;
+-    }
+     if strip_mbox_extension(name) != name {
+         return false;
+     }
+diff --git a/crates/flectar-mail-core/src/sync/exchange/search.rs b/crates/flectar-mail-core/src/sync/exchange/search.rs
+index af83265977..7f187f9593 100644
+--- a/crates/flectar-mail-core/src/sync/exchange/search.rs
++++ b/crates/flectar-mail-core/src/sync/exchange/search.rs
+@@ -76,7 +76,7 @@ pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Re
+         let goes_on = || !complete.is_closed();
+         // Agents ask for one search at a time (see `AccountHandle::agent_turn`),
+         // so one that waits meanwhile is the user's.
+-        let stops = || Instant::now() >= until || for_agent && !asked.is_empty();
++        let stops = || Instant::now() >= until;
+         if !goes_on() {
+             continue;
+         }

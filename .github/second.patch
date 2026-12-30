@@ -1,0 +1,55 @@
+diff --git a/crates/flectar-mail-core/src/mail_import/scan.rs b/crates/flectar-mail-core/src/mail_import/scan.rs
+index b57576bb68..f9daeaeda2 100644
+--- a/crates/flectar-mail-core/src/mail_import/scan.rs
++++ b/crates/flectar-mail-core/src/mail_import/scan.rs
+@@ -433,6 +433,9 @@ fn take_deliveries(tree: &mut Tree, nodes: &mut Vec<&Node>, parent: &mut Found)
+             return false;
+         }
+         let named = delivery_name(&child.name);
++        if *size == 0 {
++            return !named;
++        }
+         if !named && tree.head(location).is_ok_and(|head| is_mbox(&head)) {
+             return true;
+         }
+@@ -446,6 +449,9 @@ fn take_deliveries(tree: &mut Tree, nodes: &mut Vec<&Node>, parent: &mut Found)
+ /// other stores use a timestamp, a unique part and the host, or add flags.
+ /// A file ending in .eml or .msg is one message, as everywhere else.
+ fn delivery_name(name: &str) -> bool {
++    if has_extension(name, "eml") || has_extension(name, "msg") {
++        return true;
++    }
+     if strip_mbox_extension(name) != name {
+         return false;
+     }
+@@ -487,7 +493,7 @@ fn find(tree: &mut Tree, mut nodes: Vec<&Node>, depth: usize, files_are_mboxes:
+     }
+     // Dovecot's subfolders count beside any cur or new. An empty file with a
+     // name of its own there must not hide them.
+-    let has_maildir_dirs = !scanned.is_empty();
++    let _has_maildir_dirs = !scanned.is_empty();
+     let mut descend = |tree: &mut Tree, folder: &Node| match scanned.remove(folder.name.as_str()) {
+         Some(children) => find(tree, children, depth + 1, true),
+         None => find(tree, folder.children(), depth + 1, false),
+@@ -552,7 +558,7 @@ fn find(tree: &mut Tree, mut nodes: Vec<&Node>, depth: usize, files_are_mboxes:
+             continue;
+         }
+         if node.name.starts_with('.') {
+-            if has_maildir_dirs && node.has_maildir_dirs() {
++            if level.is_maildir || !node.has_maildir_dirs() {
+                 let below = descend(tree, node);
+                 dovecot(&mut level.own, &node.name, below);
+             }
+diff --git a/crates/flectar-mail-core/src/sync/exchange/search.rs b/crates/flectar-mail-core/src/sync/exchange/search.rs
+index 7f187f9593..fd645102f3 100644
+--- a/crates/flectar-mail-core/src/sync/exchange/search.rs
++++ b/crates/flectar-mail-core/src/sync/exchange/search.rs
+@@ -76,7 +76,7 @@ pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Re
+         let goes_on = || !complete.is_closed();
+         // Agents ask for one search at a time (see `AccountHandle::agent_turn`),
+         // so one that waits meanwhile is the user's.
+-        let stops = || Instant::now() >= until;
++        let stops = || Instant::now() >= until || !asked.is_empty();
+         if !goes_on() {
+             continue;
+         }
