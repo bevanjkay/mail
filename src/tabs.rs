@@ -1220,7 +1220,7 @@ impl Tabs {
         });
         place.images = conversation.and_then(|id| {
             if state.conversation_owner_id == Some(id) && state.rendered_id == Some(id) {
-                state.kept.loaded_images()
+                state.kept.loaded_images(&state.conversation_messages)
             } else {
                 state.kept.restore_images
             }
@@ -3059,10 +3059,16 @@ mod tests {
         let runtime = context.runtime.clone();
         let tabs = Tabs::new(&app, context);
         app.set_active_view("mail".into());
-        let message = |id: i32| MailMessage {
-            id,
-            folder: "Inbox".into(),
-            ..MailMessage::default()
+        let same: fn(&mut MailMessage) = |_| {};
+        let changed = Cell::new(same);
+        let message = |id: i32| {
+            let mut message = MailMessage {
+                id,
+                folder: "Inbox".into(),
+                ..MailMessage::default()
+            };
+            changed.get()(&mut message);
+            message
         };
         // The conversation's messages arrive after its row is selected.
         let load = |shown: usize| {
@@ -3131,6 +3137,24 @@ mod tests {
         tabs.restore(0);
         load(1);
         assert!(!loaded(70), "the setting changed meanwhile");
+
+        // Nor does a message whose sender was blocked meanwhile get them, or
+        // a later one that was given the id of a deleted one.
+        let cases: [(fn(&mut MailMessage), bool); 3] = [
+            (same, true),
+            (|message| message.sender_blocked = true, false),
+            (|message| message.date_ms = 1, false),
+        ];
+        for (index, (change, shown)) in cases.into_iter().enumerate() {
+            changed.set(same);
+            load(1);
+            state.borrow_mut().kept.open.load_images(70);
+            switch();
+            changed.set(change);
+            tabs.restore(0);
+            load(1);
+            assert_eq!(loaded(70), shown, "case {index}");
+        }
     }
 
     /// A tab on a draft that Drafts opened by itself doesn't name it, as it can
