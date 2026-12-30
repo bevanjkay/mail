@@ -1337,6 +1337,28 @@ fn undefined(env: napi_env) -> napi_value {
     value
 }
 
+/// Installs the closures a notification's button needs, where the page of a
+/// running window hasn't installed its own.
+#[cfg(background_engine)]
+pub(super) unsafe fn install_for_button(env: napi_env, bridge: napi_value) {
+    let withdraw: ffi::napi_threadsafe_function_call_js = call_string_arg;
+    let badge: ffi::napi_threadsafe_function_call_js = call_int_arg;
+    let closures: [(&'static [u8], &'static AtomicUsize, _); 2] = [
+        (
+            b"withdrawNotifications\0",
+            &WITHDRAW_NOTIFICATIONS,
+            withdraw,
+        ),
+        (b"setBadge\0", &SET_BADGE, badge),
+    ];
+    for (name, slot, trampoline) in closures {
+        if slot.load(Ordering::SeqCst) == 0 {
+            // SAFETY: the caller passes live handles on the JS thread.
+            unsafe { install_property(env, bridge, name, slot, trampoline) };
+        }
+    }
+}
+
 /// Wrap one property of the bridge object in a thread-safe function and store
 /// its handle in `slot`.
 unsafe fn install_property(
@@ -1900,7 +1922,7 @@ unsafe fn read_int64(env: napi_env, value: napi_value) -> Option<i64> {
     (rc == ffi::NAPI_OK).then_some(number)
 }
 
-unsafe fn read_string(env: napi_env, value: napi_value) -> Option<String> {
+pub(super) unsafe fn read_string(env: napi_env, value: napi_value) -> Option<String> {
     // SAFETY: NAPI two-step string read; the buffer matches the reported size.
     unsafe {
         let mut length: usize = 0;

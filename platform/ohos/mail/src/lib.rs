@@ -17,6 +17,8 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(background_engine)]
+use std::sync::{MutexGuard, PoisonError, mpsc::Receiver};
 use std::time::{Duration, Instant};
 
 use flectar_mail::flectar_mail_core::accounts::credentials::{CredentialStore, Slot, WITHOUT_ID};
@@ -45,7 +47,8 @@ const MODULE_NAME: &[u8] = b"flectar_mail_ohos\0";
 const APP_DATA_ROOT: &str = "/data/storage/el2/base/files";
 const APP_CACHE_ROOT: &str = "/data/storage/el2/base/cache";
 
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// Whether the window's thread was started in this process.
+static WINDOW_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// The window and the WorkScheduler extension run in separate processes. A
 /// lock file in the app's data directory keeps only one mail store open at a
@@ -65,6 +68,10 @@ const STORE_WAIT_LIMIT: Duration = Duration::from_secs(150);
 /// How often a running check looks for the window.
 #[cfg(background_engine)]
 const WINDOW_LOOK_EVERY: Duration = Duration::from_millis(250);
+/// The longest a notification's button waits for a check to close the store.
+/// The app then opens for the button instead.
+#[cfg(background_engine)]
+const BUTTON_WAIT: Duration = Duration::from_secs(10);
 
 fn open_lock_file(path: &Path) -> std::io::Result<File> {
     File::options()
@@ -155,6 +162,38 @@ fn window_holds_lock(file: &File) -> bool {
     }
 }
 
+/// The window's lock and the store's, for a button on a notification. As the
+/// window does, it takes the window's first, which stops a running check.
+/// `None` once `window` says that one starts in this process, or when the
+/// store isn't free within `limit`.
+#[cfg(background_engine)]
+fn locks_for_button(
+    internal: &Path,
+    window: impl Fn() -> bool,
+    limit: Duration,
+) -> Option<(File, File)> {
+    let open = |name| {
+        open_lock_file(&internal.join(name))
+            .inspect_err(|error| tracing::warn!(%error, name, "mail: could not open a lock"))
+            .ok()
+    };
+    let (window_lock, store_lock) = (open(WINDOW_LOCK_FILE)?, open(STORE_LOCK_FILE)?);
+    let deadline = Instant::now() + limit;
+    let mut stops_check = false;
+    while !window() {
+        stops_check = stops_check || window_lock.try_lock().is_ok();
+        if stops_check && store_lock.try_lock().is_ok() {
+            return Some((window_lock, store_lock));
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!("mail: the store wasn't free for a notification's button");
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
 /// Routes `tracing` (used throughout the app and its core) to hilog — mirroring
 /// the Android shell's observability setup. Application stderr is not visible
 /// on device, so this is the only way to see the app's own logs.
@@ -198,20 +237,21 @@ mod observability {
     }
 }
 
+/// Runs for each load: once for the page's XComponent and once for an import
+/// by an ability, each with an exports object of its own. A notification's
+/// button and the window can so load it in one process, in either order.
 unsafe extern "C" fn module_init(env: napi_env, exports: napi_value) -> napi_value {
-    if INITIALIZED.swap(true, Ordering::SeqCst) {
-        return exports;
-    }
     observability::install();
-    slint_ohos_backend::ohos_info!("mail: NAPI module init (XComponent load)");
+    slint_ohos_backend::ohos_info!("mail: NAPI module init");
 
     // SAFETY: `env`/`exports` are the NAPI module-init arguments, valid for the
     // duration of this call.
     unsafe { register_module_functions(env, exports) };
 
     // The XComponent page passes its surface to the module at load time. A
-    // headless import (the WorkScheduler extension) has none: it only uses
-    // the exported errand functions, so don't start the Slint thread for it.
+    // headless import (the WorkScheduler extension, a notification's button)
+    // has none: it only uses the exported errand functions, so don't start the
+    // Slint thread for it.
     // SAFETY: `env`/`exports` are the NAPI module-init arguments; the property
     // lookup + `napi_unwrap` follow the OHOS XComponent module contract.
     let component = unsafe {
@@ -240,6 +280,9 @@ unsafe extern "C" fn module_init(env: napi_env, exports: napi_value) -> napi_val
         component
     };
 
+    if WINDOW_LOADED.swap(true, Ordering::SeqCst) {
+        return exports;
+    }
     if let Err(err) = slint_ohos_backend::start(run_mail) {
         slint_ohos_backend::ohos_error!("mail: failed to start Slint thread: {err}");
         return exports;
@@ -354,6 +397,21 @@ unsafe fn register_module_functions(env: napi_env, exports: napi_value) {
             (
                 &b"findQrCode\0"[..],
                 bridge::find_qr_code as ffi::napi_callback,
+            ),
+            #[cfg(background_engine)]
+            (
+                &b"respondNotification\0"[..],
+                respond_notification as ffi::napi_callback,
+            ),
+            #[cfg(background_engine)]
+            (
+                &b"finishNotifications\0"[..],
+                finish_notifications as ffi::napi_callback,
+            ),
+            #[cfg(background_engine)]
+            (
+                &b"stopNotifications\0"[..],
+                stop_notifications as ffi::napi_callback,
             ),
         ] {
             let mut function: napi_value = core::ptr::null_mut();
@@ -502,6 +560,9 @@ fn run_mail() -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync
     // process to close the store and release the store's lock. The window
     // keeps both locks for its lifetime, so while it stays in the background
     // the system's checks find the store taken and skip.
+    // A button on a notification may have the store in this process.
+    #[cfg(background_engine)]
+    button_store(&BUTTON_STORE).close();
     let window_lock = hold_window_lock(&internal.join(WINDOW_LOCK_FILE));
     let store_lock = wait_for_store_lock(&internal.join(STORE_LOCK_FILE));
     // A store opened for an in-process errand closes before the window opens
@@ -653,7 +714,7 @@ impl flectar_mail::NotificationHost for PageNotifications {
 }
 
 // ---------------------------------------------------------------------------
-// Errands without the window (WorkScheduler extension)
+// Errands without the window (WorkScheduler extension, notification buttons)
 // ---------------------------------------------------------------------------
 
 /// What opens the mail store for the WorkScheduler extension: the same
@@ -674,17 +735,22 @@ pub(crate) fn engine_services() -> Result<flectar_mail::EngineServices, String> 
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *held = Some(lock);
     }
-    Ok(flectar_mail::EngineServices {
-        paths: flectar_mail::PlatformContext::app_private_paths(
-            internal,
-            PathBuf::from(APP_CACHE_ROOT),
-        ),
+    Ok(services_without_window(
+        internal,
+        PathBuf::from(APP_CACHE_ROOT),
+    ))
+}
+
+#[cfg(background_engine)]
+fn services_without_window(internal: PathBuf, cache: PathBuf) -> flectar_mail::EngineServices {
+    flectar_mail::EngineServices {
+        paths: flectar_mail::PlatformContext::app_private_paths(internal, cache),
         credentials: Arc::new(OhosAssetCredentialStore),
         oauth_redirects: Arc::new(
             flectar_mail::flectar_mail_core::oauth::redirect::LoopbackRedirectBroker::default(),
         ),
         host: Arc::new(PageNotifications),
-    })
+    }
 }
 
 #[cfg(background_engine)]
@@ -853,6 +919,291 @@ pub(crate) unsafe extern "C" fn check_for_mail(
             let _ = ffi::napi_resolve_deferred(env, deferred, value);
         }
         promise
+    }
+}
+
+/// The mail store that buttons on notifications share without the window.
+#[cfg(background_engine)]
+struct ButtonStore {
+    /// The window's lock and the store's, while buttons have the store.
+    locks: Option<(File, File)>,
+    /// Each ends once the server has a button's change, or won't in this run.
+    sending: Vec<Receiver<()>>,
+    /// A change is saved that the count on the app icon may not show yet.
+    uncounted: bool,
+}
+
+#[cfg(background_engine)]
+static BUTTON_STORE: Mutex<ButtonStore> = Mutex::new(ButtonStore::new());
+
+#[cfg(background_engine)]
+impl ButtonStore {
+    const fn new() -> Self {
+        Self {
+            locks: None,
+            sending: Vec::new(),
+            uncounted: false,
+        }
+    }
+
+    /// Close the store before the locks go, for a window or a check that waits
+    /// for them. What the server doesn't have yet goes out with the next check
+    /// or the next start.
+    fn close(&mut self) {
+        self.sending.clear();
+        self.uncounted = false;
+        if let Some(locks) = self.locks.take() {
+            flectar_mail::window_starting();
+            flectar_mail::window_ended();
+            drop(locks);
+        }
+    }
+}
+
+#[cfg(background_engine)]
+fn button_store(store: &Mutex<ButtonStore>) -> MutexGuard<'_, ButtonStore> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Carry out a button on a notification without showing the window. Returns
+/// whether that's done: the action is saved, in the store of the `window` of
+/// this process or in one opened for it in the app's folders.
+#[cfg(background_engine)]
+fn press_button(
+    store: &Mutex<ButtonStore>,
+    [internal, cache]: [&Path; 2],
+    window: impl Fn() -> bool,
+    payload: &str,
+) -> bool {
+    if flectar_mail::parse_payload(payload).is_none() {
+        tracing::warn!("mail: a notification's button brought nothing to do");
+        return true;
+    }
+    // Buttons take turns.
+    let mut held = button_store(store);
+    if held.locks.is_none() {
+        held.locks = locks_for_button(internal, &window, BUTTON_WAIT);
+    }
+    let own = held.locks.is_some();
+    if !own && !window() {
+        return false;
+    }
+    let services = || {
+        if own {
+            Ok(services_without_window(internal.into(), cache.into()))
+        } else {
+            Err("the window hasn't opened its store".into())
+        }
+    };
+    let (sending, sent) = std::sync::mpsc::channel::<()>();
+    let saved = flectar_mail::respond_in_background(services, payload, sending);
+    if saved {
+        held.sending.push(sent);
+        held.uncounted |= own;
+    }
+    saved
+}
+
+/// Close the store after the last button, once the server has the changes if
+/// the app may `wait` for it.
+#[cfg(background_engine)]
+fn finish_buttons(store: &Mutex<ButtonStore>, wait: bool) {
+    // The first one waits for the buttons that come meanwhile too.
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let mut held = button_store(store);
+        if wait && let Some(sent) = held.sending.pop() {
+            drop(held);
+            // Nothing comes, the other end drops.
+            let _ = sent.recv();
+        } else if std::mem::take(&mut held.uncounted) {
+            drop(held);
+            flectar_mail::settle_notifications();
+        } else {
+            held.close();
+            return;
+        }
+    }
+}
+
+/// Async work for the action ability.
+#[cfg(background_engine)]
+struct ButtonWork {
+    deferred: ffi::napi_deferred,
+    work: ffi::napi_async_work,
+    run: Option<Box<dyn FnOnce() -> bool + Send>>,
+    answer: bool,
+}
+
+#[cfg(background_engine)]
+unsafe extern "C" fn button_work_execute(_env: napi_env, data: *mut c_void) {
+    // SAFETY: `data` is the `ButtonWork` boxed by `run_for_button`.
+    let work = unsafe { &mut *data.cast::<ButtonWork>() };
+    if let Some(run) = work.run.take() {
+        work.answer = run();
+    }
+}
+
+#[cfg(background_engine)]
+unsafe extern "C" fn button_work_complete(
+    env: napi_env,
+    _status: ffi::napi_status,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is the `ButtonWork` boxed by `run_for_button`, whose work
+    // ends here.
+    unsafe {
+        let work = Box::from_raw(data.cast::<ButtonWork>());
+        resolve_with(env, work.deferred, work.answer);
+        ffi::napi_delete_async_work(env, work.work);
+    }
+}
+
+#[cfg(background_engine)]
+unsafe fn resolve_with(env: napi_env, deferred: ffi::napi_deferred, answer: bool) {
+    let mut value: napi_value = core::ptr::null_mut();
+    // SAFETY: NAPI calls on the JS thread with a live deferred.
+    unsafe {
+        ffi::napi_get_boolean(env, answer, &mut value);
+        ffi::napi_resolve_deferred(env, deferred, value);
+    }
+}
+
+/// Run `run` away from the JS thread. The promise resolves with its answer, or
+/// with false when it can't run.
+#[cfg(background_engine)]
+unsafe fn run_for_button(env: napi_env, run: impl FnOnce() -> bool + Send + 'static) -> napi_value {
+    // SAFETY: NAPI calls on the JS thread; `data` lives until the work ends.
+    unsafe {
+        let mut deferred: ffi::napi_deferred = core::ptr::null_mut();
+        let mut promise: napi_value = core::ptr::null_mut();
+        let rc = ffi::napi_create_promise(env, &mut deferred, &mut promise);
+        if rc != ffi::NAPI_OK {
+            slint_ohos_backend::ohos_error!("mail: napi_create_promise failed: {rc}");
+            return undefined(env);
+        }
+        let mut resource: napi_value = core::ptr::null_mut();
+        let name = c"flectarNotificationButton";
+        let _ =
+            ffi::napi_create_string_utf8(env, name.as_ptr(), name.to_bytes().len(), &mut resource);
+        let data = Box::into_raw(Box::new(ButtonWork {
+            deferred,
+            work: core::ptr::null_mut(),
+            run: Some(Box::new(run)),
+            answer: false,
+        }));
+        let mut work: ffi::napi_async_work = core::ptr::null_mut();
+        let rc = ffi::napi_create_async_work(
+            env,
+            core::ptr::null_mut(),
+            resource,
+            button_work_execute,
+            button_work_complete,
+            data.cast(),
+            &mut work,
+        );
+        if rc != ffi::NAPI_OK {
+            slint_ohos_backend::ohos_error!("mail: napi_create_async_work failed: {rc}");
+            drop(Box::from_raw(data));
+            resolve_with(env, deferred, false);
+            return promise;
+        }
+        (*data).work = work;
+        let rc = ffi::napi_queue_async_work(env, work);
+        if rc != ffi::NAPI_OK {
+            slint_ohos_backend::ohos_error!("mail: napi_queue_async_work failed: {rc}");
+            let _ = ffi::napi_delete_async_work(env, work);
+            drop(Box::from_raw(data));
+            resolve_with(env, deferred, false);
+        }
+        promise
+    }
+}
+
+/// `respondNotification(payload, bridge)` from the action ability: carry out a
+/// notification's button without showing the window. Resolves with whether
+/// that's done; after false the ability opens the app for it. `bridge` has what
+/// withdraws the notification, for a process without the page.
+#[cfg(background_engine)]
+pub(crate) unsafe extern "C" fn respond_notification(
+    env: napi_env,
+    info: ffi::napi_callback_info,
+) -> napi_value {
+    // SAFETY: live `env`/`info`; `argv` holds the payload and the bridge object.
+    unsafe {
+        let mut argc: usize = 2;
+        let mut argv: [napi_value; 2] = [core::ptr::null_mut(); 2];
+        let rc = ffi::napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            argv.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        let payload = if rc == ffi::NAPI_OK && argc >= 1 {
+            bridge::read_string(env, argv[0]).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if rc == ffi::NAPI_OK && argc >= 2 {
+            bridge::install_for_button(env, argv[1]);
+        }
+        run_for_button(env, move || {
+            proxy::install();
+            metered::install();
+            trust::install();
+            let window = || WINDOW_LOADED.load(Ordering::SeqCst);
+            let folders = [Path::new(APP_DATA_ROOT), Path::new(APP_CACHE_ROOT)];
+            press_button(&BUTTON_STORE, folders, window, &payload)
+        })
+    }
+}
+
+/// `finishNotifications(wait)` from the action ability, after a button: close
+/// the store, once the server has the change if the app may wait for it.
+#[cfg(background_engine)]
+pub(crate) unsafe extern "C" fn finish_notifications(
+    env: napi_env,
+    info: ffi::napi_callback_info,
+) -> napi_value {
+    // SAFETY: live `env`/`info`; `argv` holds one boolean.
+    unsafe {
+        let mut argc: usize = 1;
+        let mut argv: [napi_value; 1] = [core::ptr::null_mut()];
+        let rc = ffi::napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            argv.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        let mut wait = false;
+        if rc == ffi::NAPI_OK && argc >= 1 {
+            let _ = ffi::napi_get_value_bool(env, argv[0], &mut wait);
+        }
+        run_for_button(env, move || {
+            finish_buttons(&BUTTON_STORE, wait);
+            true
+        })
+    }
+}
+
+/// `stopNotifications()` from the action ability, whose time is up: close the
+/// store now.
+#[cfg(background_engine)]
+pub(crate) unsafe extern "C" fn stop_notifications(
+    env: napi_env,
+    _info: ffi::napi_callback_info,
+) -> napi_value {
+    // SAFETY: a live NAPI env on the JS thread.
+    unsafe {
+        run_for_button(env, || {
+            button_store(&BUTTON_STORE).close();
+            true
+        })
     }
 }
 
@@ -1050,3 +1401,143 @@ extern "C" fn register_module() {
 #[used]
 #[unsafe(link_section = ".init_array")]
 static REGISTER_MODULE: extern "C" fn() = register_module;
+
+#[cfg(all(test, background_engine))]
+mod tests {
+    use super::*;
+
+    const SOON: Duration = Duration::from_secs(60);
+
+    /// A folder for the locks of one test.
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("flectar-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn lock(folder: &Path, name: &str) -> File {
+        try_lock_store(&folder.join(name)).unwrap()
+    }
+
+    #[test]
+    fn a_button_keeps_checks_and_the_window_away_until_it_is_done() {
+        let folder = folder("button-alone");
+        for _ in 0..2 {
+            let locks = locks_for_button(&folder, || false, Duration::ZERO).unwrap();
+            let window = open_lock_file(&folder.join(WINDOW_LOCK_FILE)).unwrap();
+            assert!(window_holds_lock(&window));
+            assert!(try_lock_store(&folder.join(STORE_LOCK_FILE)).is_err());
+            drop(locks);
+            assert!(!window_holds_lock(&window));
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_button_stops_a_check_and_waits_for_its_store() {
+        let folder = folder("button-check");
+        let store = lock(&folder, STORE_LOCK_FILE);
+        let window = open_lock_file(&folder.join(WINDOW_LOCK_FILE)).unwrap();
+        let check = std::thread::spawn(move || {
+            while !window_holds_lock(&window) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(store);
+        });
+        assert!(locks_for_button(&folder, || false, SOON).is_some());
+        check.join().unwrap();
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_button_leaves_the_store_to_a_window_that_starts() {
+        let folder = folder("button-window");
+        let _window = lock(&folder, WINDOW_LOCK_FILE);
+        let looks = std::cell::Cell::new(0);
+        let starts = || looks.replace(looks.get() + 1) == 2;
+        assert!(locks_for_button(&folder, starts, SOON).is_none());
+        assert_eq!(looks.get(), 3);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_button_gives_up_on_a_store_that_stays_taken() {
+        let folder = folder("button-taken");
+        let _store = lock(&folder, STORE_LOCK_FILE);
+        assert!(locks_for_button(&folder, || false, Duration::from_millis(100)).is_none());
+        // What it took meanwhile is free again.
+        drop(lock(&folder, WINDOW_LOCK_FILE));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Mark as read for a message that isn't there, so there is nothing to do.
+    const PRESSED: &str = "flectar-mail-notification:1;read;1;1;1";
+
+    /// One store is open at a time in a process, so these tests take turns.
+    static ENGINE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_button_is_done_only_once_it_is_saved() {
+        let _turn = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(flectar_mail::parse_payload(PRESSED).is_some());
+        let folder = folder("button-saved");
+        let cache = folder.join("cache");
+        let store = Mutex::new(ButtonStore::new());
+        // The window is there but has no store.
+        assert!(!press_button(&store, [&folder, &cache], || true, PRESSED));
+        // The one opened for the button closes with the last, and opens anew.
+        for _ in 0..2 {
+            for _ in 0..2 {
+                assert!(press_button(&store, [&folder, &cache], || false, PRESSED));
+                assert!(try_lock_store(&folder.join(STORE_LOCK_FILE)).is_err());
+            }
+            finish_buttons(&store, true);
+            drop(lock(&folder, STORE_LOCK_FILE));
+        }
+        // One that can't open saves nothing.
+        let data = folder.join("broken");
+        fs::create_dir_all(data.join("data").join("flectar-mail.db")).unwrap();
+        assert!(!press_button(&store, [&data, &cache], || false, PRESSED));
+        button_store(&store).close();
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_store_stays_until_the_server_has_every_change() {
+        let _turn = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
+        let folder = folder("button-sent");
+        let locks = || locks_for_button(&folder, || false, Duration::ZERO);
+        let store = Arc::new(Mutex::new(ButtonStore::new()));
+        let press = || {
+            let (sending, sent) = std::sync::mpsc::channel();
+            let mut held = button_store(&store);
+            held.locks = held.locks.take().or_else(locks);
+            held.sending.push(sent);
+            sending
+        };
+        let first = press();
+        let finish = std::thread::spawn({
+            let store = Arc::clone(&store);
+            move || finish_buttons(&store, true)
+        });
+        // It waits for the one that comes meanwhile too.
+        while !button_store(&store).sending.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = press();
+        drop(first);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!finish.is_finished());
+        assert!(try_lock_store(&folder.join(STORE_LOCK_FILE)).is_err());
+        drop(second);
+        finish.join().unwrap();
+        drop(lock(&folder, STORE_LOCK_FILE));
+
+        // It closes at once where the app may not wait.
+        let _third = press();
+        finish_buttons(&store, false);
+        drop(lock(&folder, STORE_LOCK_FILE));
+        fs::remove_dir_all(folder).unwrap();
+    }
+}
