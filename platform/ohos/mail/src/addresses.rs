@@ -25,7 +25,10 @@ pub(crate) fn names_a_handed_over_file(address: &str, own_bundle: &str) -> bool 
     }
     // A second copy of an app has a number in front, as in `+clone-1+name`.
     let bundle = owner.rsplit('+').next().unwrap_or(owner);
-    if own_bundle.is_empty() || bundle.is_empty() || bundle.eq_ignore_ascii_case(own_bundle) {
+    if own_bundle.is_empty()
+        || matches!(bundle, "" | "." | "..")
+        || bundle.eq_ignore_ascii_case(own_bundle)
+    {
         return false;
     }
     let path = path.split(['?', '#']).next().unwrap_or(path);
@@ -143,6 +146,9 @@ mod tests {
             "file://com.example.notes/files/a%zz.txt",
             "file://com.example.notes/files/a%00.txt",
             "file://com.example.notes\\files/a.txt",
+            "file://./files/a.txt",
+            "file://../files/a.txt",
+            "file://+clone-1+../files/a.txt",
             "file://user@com.example.notes/files/a.txt",
             "file://com.example.notes/files/%2E%2E/a.txt",
         ] {
