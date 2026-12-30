@@ -13,7 +13,8 @@ use super::jmap::{
     Answer, JmapDiscovery, Questions, answered, check_jmap_with, discover_jmap_with,
     same_server_domain,
 };
-use super::{DavServer, Discovery, Source};
+use super::{DavServer, Discovery, MailServer, Source};
+use crate::models::ConnectionSecurity;
 use crate::net::dns::Service;
 
 const ADDRESS: &str = "ada@example.com";
@@ -299,6 +300,77 @@ async fn a_file_can_name_the_session_or_a_path() {
         let found = below.find(config).await.unwrap();
         assert_eq!(found.url, "https://example.com/mail", "{entry}");
     }
+}
+
+/// A file that names a mail server and no JMAP, as most do.
+fn mail_file(source: Source, trusted: bool, host: &str) -> Option<Discovery> {
+    let imap = MailServer {
+        host: host.into(),
+        port: 993,
+        security: ConnectionSecurity::Tls,
+        username: Some("ada".into()),
+    };
+    file(source, trusted, "").map(|file| Discovery {
+        imap: Some(imap),
+        jmap: None,
+        ..file
+    })
+}
+
+/// The mail server has JMAP, which neither the file nor DNS names, and the
+/// domain's website is somebody else's.
+#[tokio::test(start_paused = true)]
+async fn the_mail_server_itself_is_asked_last() {
+    let servers = Servers::default()
+        .answer(
+            "https://mail.example.com/.well-known/jmap",
+            moved("/jmap/session"),
+        )
+        .jmap("https://mail.example.com/jmap/session");
+    let config = mail_file(Source::Provider, true, "mail.example.com");
+    let found = servers.find(config.clone()).await.unwrap();
+    assert_eq!(found.url, "https://mail.example.com");
+    assert_eq!(found.username.as_deref(), Some("ada"));
+    assert_eq!(found.source, DavSource::Config(Source::Provider));
+    assert!(found.trusted && found.checked);
+
+    // What the domain publishes comes first.
+    let website = servers.clone().jmap(WEBSITE);
+    let found = website.find(config).await.unwrap();
+    assert_eq!(found.source, DavSource::WellKnown);
+    assert_eq!(website.asked().last().unwrap(), WEBSITE);
+
+    // A server in the domain needs no confirming, however the file came.
+    let config = mail_file(Source::Provider, false, "mail.example.com");
+    assert!(servers.find(config).await.unwrap().trusted);
+    let pop3 = mail_file(Source::Database, true, "mail.example.com").map(|file| Discovery {
+        pop3: file.imap.clone(),
+        imap: None,
+        ..file
+    });
+    let found = servers.find(pop3).await.unwrap();
+    assert_eq!(found.source, DavSource::Config(Source::Database));
+}
+
+/// A mail server without JMAP is never offered, and one that has to be
+/// confirmed isn't asked.
+#[tokio::test(start_paused = true)]
+async fn a_mail_server_is_offered_only_once_it_has_answered() {
+    let page = Servers::default();
+    let config = mail_file(Source::Provider, true, "mail.example.com");
+    assert_eq!(page.find(config).await, None);
+
+    let servers = Servers::default().jmap("https://imap.hoster.example/.well-known/jmap");
+    for source in [Source::Provider, Source::MailHost] {
+        let config = mail_file(source, false, "imap.hoster.example");
+        assert_eq!(servers.find(config).await, None);
+    }
+    let asked = servers.asked();
+    assert!(!asked.iter().any(|url| url.contains("hoster")), "{asked:?}");
+    // A file over HTTPS vouches for its servers.
+    let config = mail_file(Source::Provider, true, "imap.hoster.example");
+    let found = servers.find(config).await.unwrap();
+    assert_eq!(found.url, "https://imap.hoster.example");
 }
 
 /// Nothing about the person is part of a question.

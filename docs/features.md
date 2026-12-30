@@ -433,7 +433,9 @@ Gmail's servers for a Gmail address, fill in the form without a lookup.
 The domain's JMAP server is looked up at the same time (RFC 8620), and the other
 servers don't wait for it. An entry in the configuration file comes first, then
 the domain's JMAP record in DNS, and then the domain's own `/.well-known/jmap`
-address over HTTPS. With JMAP chosen, the address is filled in once a JMAP
+address over HTTPS. If none of them leads to a server, the mail server from the
+configuration file is asked for the same address, unless you would have to confirm
+that server first. With JMAP chosen, the address is filled in once a JMAP
 server has answered there without a sign-in, so a website that answers
 everything isn't taken for one. A server that DNS places outside the address's
 domain isn't contacted until you tick **I checked this server and trust it**.

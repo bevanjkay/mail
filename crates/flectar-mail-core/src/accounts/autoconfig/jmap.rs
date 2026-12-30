@@ -1,6 +1,9 @@
 //! Where a new account's JMAP server is, from its email address: the entry
 //! in the provider's configuration file, then the domain's `_jmap._tcp` SRV
 //! record, then the domain's own well-known address (RFC 8620 section 2.2).
+//! After those the mail server the file names is asked, since many files
+//! leave JMAP out and a domain's website is often on another server.
+//!
 //! They are looked up beside the file, so the other servers never wait for
 //! this one, and an address the domain vouches for counts only once a JMAP
 //! server has answered there. A server that could be anyone's isn't
@@ -15,7 +18,7 @@ use reqwest::{StatusCode, header};
 use url::Url;
 
 use super::dav::{DavSource, MAX_REDIRECTS, PROBE_TIMEOUT, Pending, in_domain, registrable};
-use super::{Discovery, split_address};
+use super::{Discovery, Source, split_address};
 use crate::jmap::client::normalize_base_url;
 use crate::net::dns;
 
@@ -100,8 +103,9 @@ fn questions() -> Questions<'static> {
     }
 }
 
-/// The first place in order at which a JMAP server answers. All are asked
-/// at once, and a result counts once every place above it has failed.
+/// The first place in order at which a JMAP server answers. All that can name
+/// one are asked at once, and a result counts once every place above it has
+/// failed. The mail server is asked after them.
 pub(crate) async fn discover_jmap_with(
     address: &str,
     config: impl Future<Output = Option<Discovery>> + Send,
@@ -111,8 +115,10 @@ pub(crate) async fn discover_jmap_with(
         config.await;
         return None;
     };
+    let config = config.shared();
+    let file = config.clone();
     let mut places = FuturesOrdered::new();
-    places.push_back(async { from_config(&config.await?, questions).await }.boxed());
+    places.push_back(async move { from_config(&file.await?, questions).await }.boxed());
     places.push_back(from_dns(&domain, questions).boxed());
     places.push_back(from_website(&domain, questions).boxed());
     while let Some(found) = places.next().await {
@@ -120,7 +126,7 @@ pub(crate) async fn discover_jmap_with(
             return found;
         }
     }
-    None
+    from_mail_server(&config.await?, &domain, questions).await
 }
 
 /// Asks the server the person confirmed whether it is a JMAP server. What
@@ -227,6 +233,29 @@ async fn from_dns(domain: &str, questions: &Questions<'_>) -> Option<JmapDiscove
 async fn from_website(domain: &str, questions: &Questions<'_>) -> Option<JmapDiscovery> {
     let base = Url::parse(&format!("https://{domain}")).ok()?;
     server(vec![base], DavSource::WellKnown, true, questions).await
+}
+
+/// The file's mail server, when JMAP answers there too. Nothing says that it
+/// has JMAP, so it is asked only where its address needs no confirming, and
+/// never shown unasked.
+async fn from_mail_server(
+    discovery: &Discovery,
+    domain: &str,
+    questions: &Questions<'_>,
+) -> Option<JmapDiscovery> {
+    let mail = discovery.imap.as_ref().or(discovery.pop3.as_ref())?;
+    // A server in the domain proves itself with that domain's certificate,
+    // also when the file could have been altered on the way.
+    let own = discovery.source == Source::Provider && in_domain(&mail.host, domain);
+    if mail.host == domain || !(discovery.trusted || own) {
+        return None;
+    }
+    let base = Url::parse(&format!("https://{}", mail.host)).ok()?;
+    let source = DavSource::Config(discovery.source);
+    Some(JmapDiscovery {
+        username: mail.username.clone(),
+        ..server(vec![base], source, true, questions).await?
+    })
 }
 
 /// The addresses to connect to that a file's entry can mean. It names the
