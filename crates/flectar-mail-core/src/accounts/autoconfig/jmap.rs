@@ -136,19 +136,37 @@ pub(crate) async fn check_jmap_with(
     questions: &Questions<'_>,
 ) -> Option<JmapDiscovery> {
     let url = first_answering(&found.bases, questions).await?;
-    let host = Url::parse(&url).ok()?.host_str().map(registrable);
     Some(JmapDiscovery {
+        host: server_domain(&url),
         url,
-        host,
         checked: true,
         ..found.clone()
     })
 }
 
+/// The server of another domain to which the domain's own address led while
+/// connecting ([`crate::error::CoreError::JmapElsewhere`]). It has answered,
+/// and the person confirms it.
+pub fn jmap_elsewhere(url: &str) -> JmapDiscovery {
+    JmapDiscovery {
+        url: url.to_owned(),
+        username: None,
+        source: DavSource::WellKnown,
+        trusted: false,
+        host: server_domain(url),
+        checked: true,
+        bases: Vec::new(),
+    }
+}
+
+/// The registrable domain of the server at `url`.
+fn server_domain(url: &str) -> Option<String> {
+    Url::parse(url).ok()?.host_str().map(registrable)
+}
+
 /// Whether both addresses are on servers of one registrable domain.
 pub fn same_server_domain(one: &str, other: &str) -> bool {
-    let domain = |url: &str| Url::parse(url).ok()?.host_str().map(registrable);
-    domain(one).is_some_and(|domain_of_one| Some(domain_of_one) == domain(other))
+    server_domain(one).is_some_and(|domain| Some(domain) == server_domain(other))
 }
 
 /// A server at `bases`, asked now if it's trusted.

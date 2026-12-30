@@ -65,7 +65,7 @@ export component AccountDiscoveryNotice inherits VerticalLayout {
         return AccountDiscovery.state == "none" ? @tr("No JMAP server was found for {}. Your provider's help pages give its address.", AccountDiscovery.domain)
             : AccountDiscovery.source == "mail-host" ? @tr("{0}'s mail goes to servers at {1}, so this is {1}'s server. DNS answers can be forged, so check the address before connecting.", AccountDiscovery.domain, AccountDiscovery.mail-host)
             : AccountDiscovery.source == "dns" && !AccountDiscovery.trusted ? @tr("{0}'s DNS records point to a server at {1}. DNS answers can be forged, so check the address before connecting.", AccountDiscovery.domain, AccountDiscovery.mail-host)
-            : !AccountDiscovery.trusted ? @tr("This server address for {} came over an unencrypted connection and could have been changed on the way. Check it before connecting.", AccountDiscovery.domain)
+            : !AccountDiscovery.trusted && AccountDiscovery.source != "website" ? @tr("This server address for {} came over an unencrypted connection and could have been changed on the way. Check it before connecting.", AccountDiscovery.domain)
             : AccountDiscovery.source == "database" ? @tr("The server address for {} is filled in from the public provider database. Check it before connecting.", AccountDiscovery.domain)
             : AccountDiscovery.source == "dns" ? @tr("The server address is filled in from {}'s DNS records.", AccountDiscovery.domain)
             : AccountDiscovery.source == "website" ? @tr("The server address is filled in from {}'s website.", AccountDiscovery.domain)

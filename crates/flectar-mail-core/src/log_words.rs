@@ -952,6 +952,7 @@ mod tests {
             CoreError::ImapParse(text()),
             CoreError::Jmap(text()),
             CoreError::JmapRefused(text()),
+            CoreError::JmapElsewhere(text()),
             CoreError::Pop3(text()),
             CoreError::Exchange(text()),
             CoreError::ExchangeRefused(text()),
@@ -1051,6 +1052,7 @@ mod tests {
             | CoreError::ImapParse(_)
             | CoreError::Jmap(_)
             | CoreError::JmapRefused(_)
+            | CoreError::JmapElsewhere(_)
             | CoreError::Pop3(_)
             | CoreError::Exchange(_)
             | CoreError::ExchangeRefused(_)

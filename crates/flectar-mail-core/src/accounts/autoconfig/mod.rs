@@ -27,7 +27,7 @@ mod parse;
 mod tests;
 
 pub use dav::{DavDiscovery, DavService, DavSource, discover_dav};
-pub use jmap::{JmapDiscovery, check_jmap, discover_account, same_server_domain};
+pub use jmap::{JmapDiscovery, check_jmap, discover_account, jmap_elsewhere, same_server_domain};
 
 use std::{future::Future, pin::Pin, time::Duration};
 

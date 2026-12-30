@@ -1,3 +1,4 @@
+use crate::accounts::autoconfig::same_server_domain;
 use crate::accounts::credentials::{self, CredentialStoreHandle, Slot};
 use crate::error::{CoreError, LimitKind, Result};
 use crate::models::{AccountConfig, clean_account_name};
@@ -971,10 +972,29 @@ pub(crate) async fn connect_as(
     server: &str,
     account: SessionAccount<'_>,
 ) -> Result<ConnectedClient> {
+    connect_from(owner, email, username, secret, server, account, true).await
+}
+
+/// As [`connect_as`]. Unless `elsewhere` is set, a server of another
+/// registrable domain that `server` leads to ends this with
+/// [`CoreError::JmapElsewhere`], before signing in.
+pub(crate) async fn connect_from(
+    owner: Owner,
+    email: &str,
+    username: &str,
+    secret: &str,
+    server: &str,
+    account: SessionAccount<'_>,
+    elsewhere: bool,
+) -> Result<ConnectedClient> {
     let base_url = normalize_base_url(server, email)?;
     let url = Url::parse(&base_url)
         .map_err(|error| CoreError::Auth(format!("invalid JMAP server address: {error}")))?;
     let (connect_base, session_url) = discover_connection_base(&url, owner).await?;
+    if !elsewhere && !same_server_domain(url.as_str(), connect_base.as_str()) {
+        let found = connect_base.as_str().trim_end_matches('/');
+        return Err(CoreError::JmapElsewhere(found.to_owned()));
+    }
     let host = connect_base.host_str().unwrap_or_default().to_owned();
     let username = if username.trim().is_empty() {
         email.trim()
@@ -2027,6 +2047,70 @@ pub(crate) mod tests {
                 .iter()
                 .all(|request| { request.contains("Bearer api-token") })
         );
+    }
+
+    /// A new account without a server address signs in at a server of its own
+    /// domain, and nowhere else before the person has seen where.
+    #[tokio::test]
+    async fn a_new_account_signs_in_only_within_its_own_domain() {
+        for (own, signs_in) in [("localhost", true), ("127.0.0.1", false)] {
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_origin = format!("http://localhost:{}", target.local_addr().unwrap().port());
+            let session = session_body(&target_origin, true);
+            let target_task = tokio::spawn(async move {
+                let mut signed_in = false;
+                loop {
+                    let (mut stream, _) = target.accept().await.unwrap();
+                    let request = read_request_head(&mut stream).await;
+                    if request.starts_with("GET /asked ") {
+                        return signed_in;
+                    }
+                    signed_in |= request.to_ascii_lowercase().contains("authorization:");
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        session.len(),
+                        session
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let source_origin = format!("http://{own}:{}", source.local_addr().unwrap().port());
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_origin}/.well-known/jmap\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let source_task = tokio::spawn(async move {
+                let (mut stream, _) = source.accept().await.unwrap();
+                read_request_head(&mut stream).await;
+                stream.write_all(redirect.as_bytes()).await.unwrap();
+            });
+
+            let connected = connect_from(
+                Owner::App,
+                "me@example.test",
+                "",
+                "api-token",
+                &source_origin,
+                SessionAccount::Own(None),
+                false,
+            )
+            .await;
+            source_task.await.unwrap();
+            let mut end =
+                tokio::net::TcpStream::connect(target_origin.trim_start_matches("http://"))
+                    .await
+                    .unwrap();
+            end.write_all(b"GET /asked HTTP/1.1\r\n\r\n").await.unwrap();
+            assert_eq!(target_task.await.unwrap(), signs_in, "{own}");
+            match connected {
+                Ok(connected) => assert_eq!(connected.base_url, source_origin),
+                Err(CoreError::JmapElsewhere(url)) => {
+                    assert!(!signs_in, "{own}");
+                    assert_eq!(url, target_origin);
+                }
+                Err(error) => panic!("{own}: {error}"),
+            }
+        }
     }
 
     #[tokio::test]

@@ -731,6 +731,12 @@ fn a_jmap_form_says_where_its_address_comes_from() {
                 false,
                 "example.com's DNS records point to a server at hoster.example. DNS answers can be forged, so check the address before connecting.",
             ),
+            (
+                "found",
+                "website",
+                false,
+                "The server address is filled in from example.com's website.",
+            ),
         ] {
             lookup.set_source(source.into());
             lookup.set_trusted(trusted);

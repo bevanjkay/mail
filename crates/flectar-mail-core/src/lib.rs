@@ -4020,6 +4020,7 @@ impl Core {
         {
             return Err(CoreError::Auth("an account field is too long".into()));
         }
+        let names_jmap_server = !args.jmap_url.is_empty();
         match args.mail_protocol {
             MailProtocol::Imap | MailProtocol::Pop3 => {
                 if args.incoming_host.is_empty() || args.incoming_port == 0 {
@@ -4196,13 +4197,16 @@ impl Core {
             MailProtocol::Jmap => Some(
                 net::timeouts::scope(
                     server_timeout,
-                    crate::jmap::client::connect_as(
+                    crate::jmap::client::connect_from(
                         password_account_config(&args, checked_as).proxy_owner(),
                         &args.email,
                         &args.username,
                         &args.password,
                         &args.jmap_url,
                         crate::jmap::client::SessionAccount::Own(None),
+                        // Nobody has seen where the domain's own address
+                        // leads when a new account names no server.
+                        names_jmap_server || existing.is_some(),
                     ),
                 )
                 .await?

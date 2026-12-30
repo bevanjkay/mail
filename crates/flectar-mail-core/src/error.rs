@@ -42,6 +42,11 @@ pub enum CoreError {
     /// it to a change that meets another one.
     #[error("jmap error: {0}")]
     JmapRefused(String),
+    /// The domain of a new account's address leads to a JMAP server of
+    /// another domain, at this address. Nobody has signed in there: the
+    /// person confirms the server first.
+    #[error("jmap error: the domain leads to a server of another domain")]
+    JmapElsewhere(String),
     #[error("pop3 error: {0}")]
     Pop3(String),
     /// Exchange Web Services turned a request down or answered in a way
@@ -198,7 +203,7 @@ impl CoreError {
             CoreError::Io(_) => "io",
             CoreError::Network(_) | CoreError::ResponseTooLarge { .. } => "network",
             CoreError::Imap(_) | CoreError::ImapRefused(_) | CoreError::ImapParse(_) => "imap",
-            CoreError::Jmap(_) | CoreError::JmapRefused(_) => "jmap",
+            CoreError::Jmap(_) | CoreError::JmapRefused(_) | CoreError::JmapElsewhere(_) => "jmap",
             CoreError::Pop3(_) => "pop3",
             CoreError::Exchange(_) | CoreError::ExchangeRefused(_) => "exchange",
             CoreError::NeedsSendPermission(_) => "needs_send_permission",

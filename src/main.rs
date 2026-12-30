@@ -8879,6 +8879,14 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                             Ok(account) => break Ok(account),
                             Err(error) => error,
                         };
+                        // A JMAP server of another domain is shown in the
+                        // form as well, which asks to confirm it.
+                        if let flectar_mail_core::error::CoreError::JmapElsewhere(url) = error {
+                            let _ = window.upgrade_in_event_loop(move |app| {
+                                account_discovery::led_elsewhere(&app, &url);
+                            });
+                            break Err(UiMessage::EMPTY);
+                        }
                         // A certificate issued for other names is shown in
                         // the form, which may accept it (#891). The one the
                         // user just trusted for the account's other server

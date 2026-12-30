@@ -438,7 +438,10 @@ server has answered there without a sign-in, so a website that answers
 everything isn't taken for one. A server that DNS places outside the address's
 domain isn't contacted until you tick **I checked this server and trust it**.
 Flectar Mail then asks it whether it is a JMAP server, and shows the address
-that gets your password before you can connect.
+that gets your password before you can connect. When nothing was found and you
+connect with an empty address, the domain's own address is asked once more. If it
+leads to a server of another domain, Flectar Mail doesn't sign in there. It fills in
+that server and waits for the same tick.
 
 IMAP stays chosen when a domain has both, and **Use JMAP** under the address
 changes the form over. JMAP may need a different password there, or an API token.

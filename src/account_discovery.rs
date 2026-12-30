@@ -437,6 +437,35 @@ fn apply_check(app: &AppWindow, confirmed: &JmapDiscovery, checked: Option<JmapD
     }
 }
 
+/// Shows the server of another domain to which the domain's own address led
+/// while connecting, for the person to confirm. Nobody has signed in there.
+pub(super) fn led_elsewhere(app: &AppWindow, url: &str) {
+    let email = app.get_account_email();
+    let Some(domain) = lookup_domain(&email) else {
+        return;
+    };
+    if form_protocol(app) != Some(MailProtocol::Jmap) || !app.get_jmap_url().trim().is_empty() {
+        return;
+    }
+    // A lookup that still runs has nothing to add.
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let found = FORM.with_borrow_mut(|form| {
+        let found = form
+            .found
+            .take()
+            .filter(|found| found.domain == domain)
+            .unwrap_or_default();
+        let found = Found {
+            domain,
+            jmap: Some(Some(autoconfig::jmap_elsewhere(url))),
+            ..found
+        };
+        form.found = Some(found.clone());
+        found
+    });
+    apply(app, &email, &found);
+}
+
 /// The form's servers for `protocol` from what was found, with the sign-in
 /// name the file gives.
 fn transport(
@@ -764,6 +793,41 @@ mod tests {
         apply_check(&app, &found, None);
         assert_eq!(app.get_jmap_url(), "");
         assert_eq!(state(&app), "none");
+        app.hide().unwrap();
+    }
+
+    /// With nothing found, the domain's own address is asked while
+    /// connecting. Where it leads to another domain, that server stands in the
+    /// field and waits for the tick.
+    #[test]
+    fn a_server_found_while_connecting_is_confirmed_first() {
+        headless();
+        let (app, connected) = new_form();
+        app.set_account_protocol("jmap".into());
+        look_up(&app);
+        servers_arrive(&app, None);
+        jmap_arrives(&app, None);
+        assert_eq!(state(&app), "none");
+        press(&app, "Connect account");
+        assert_eq!(connected.borrow_mut().pop().unwrap(), ["jmap", "", ""]);
+
+        led_elsewhere(&app, "https://api.hoster.example");
+        assert_eq!(app.get_jmap_url(), "https://api.hoster.example");
+        assert_eq!(state(&app), "found");
+        press(&app, "Connect account");
+        assert_eq!(connected.borrow_mut().pop(), None, "not confirmed");
+        press(&app, "I checked this server and trust it");
+        assert_eq!(state(&app), "found", "it has answered already");
+        press(&app, "Connect account");
+        assert_eq!(
+            connected.borrow_mut().pop().unwrap(),
+            ["jmap", "", "https://api.hoster.example"]
+        );
+
+        // A server the person typed meanwhile stays.
+        app.set_jmap_url("https://mail.example.net".into());
+        led_elsewhere(&app, "https://api.hoster.example");
+        assert_eq!(app.get_jmap_url(), "https://mail.example.net");
         app.hide().unwrap();
     }
 
